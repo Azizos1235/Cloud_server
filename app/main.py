@@ -63,6 +63,7 @@ _FRENCH_ERRORS = {
     "Invalid or expired token": "Le jeton est invalide ou a expiré.",
     "Invalid token": "Le jeton est invalide.",
     "Invalid email or password": "Adresse e-mail ou mot de passe invalide.",
+    "Invalid username or password": "Nom d’utilisateur ou mot de passe invalide.",
     "Invalid current password": "Le mot de passe actuel est invalide.",
     "QR code not found": "Code QR introuvable.",
     "QR code expired, ask your admin for a new one": "Le code QR a expiré. Demandez-en un nouveau à votre administrateur.",

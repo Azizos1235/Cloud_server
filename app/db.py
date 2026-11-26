@@ -60,7 +60,11 @@ async def ensure_index(cols: Cols):
 
     specs = [
         (cols.admins,   [("email", 1)], {"unique": True}),
-        (cols.superadmins, [("email", 1)], {"unique": True}),
+        (
+            cols.superadmins,
+            [("username", 1)],
+            {"unique": True, "name": "superadmin_username_unique"},
+        ),
         (cols.superusers, [("email", 1)], {"unique": True}),
         (cols.invites, [("code_hash", 1)], {"unique": True}),
         (cols.invites, [("admin_id", 1)], {}),

@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from pymongo import ReturnDocument
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.db import ensure_index
 from app.deps import get_actor, rate_limit
 from app.main import http_error
 from app.routers.admin_management import router as admin_router
@@ -98,6 +99,23 @@ class FakeCollection:
         return document if return_document == ReturnDocument.AFTER else before
 
 
+class FakeIndexCollection:
+    def __init__(self, indexes=()):
+        self.indexes = list(indexes)
+        self.created_indexes = []
+        self.dropped_indexes = []
+        self.name = "fake"
+
+    async def list_indexes(self):
+        return FakeCursor(self.indexes)
+
+    async def create_index(self, keys, **options):
+        self.created_indexes.append((keys, options))
+
+    async def drop_index(self, name):
+        self.dropped_indexes.append(name)
+
+
 class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.superadmin_id = ObjectId("65a000000000000000000001")
@@ -107,10 +125,10 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.now = datetime.now(timezone.utc)
         self.superadmin = {
             "_id": self.superadmin_id,
-            "name": "Root",
-            "email": "root@example.com",
+            "username": "root-user",
             "password_hash": "unused",
             "must_change_password": False,
+            "created_at": self.now,
         }
         self.admin = {
             "_id": self.admin_id,
@@ -156,6 +174,55 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(auth_router)
         app.include_router(invites_router)
         return app, cols
+
+    async def test_startup_indexing_leaves_legacy_superadmin_document_and_index_untouched(self):
+        legacy_document = {
+            "_id": self.superadmin_id,
+            "email": "legacy@example.test",
+            "password_hash": "preserved-hash",
+            "must_change_password": False,
+            "created_at": self.now,
+        }
+        superadmins = FakeIndexCollection([{
+            "name": "email_1",
+            "key": {"email": 1},
+            "unique": True,
+        }])
+        superadmins.documents = [dict(legacy_document)]
+        collections = {
+            name: FakeIndexCollection()
+            for name in (
+                "eleveurs",
+                "subscription_requests",
+                "daily",
+                "admins",
+                "superusers",
+                "invites",
+                "qr_tokens",
+                "tasks",
+                "realtime",
+                "dispatch",
+                "profiles",
+                "alerts",
+            )
+        }
+        collections["superadmins"] = superadmins
+
+        await ensure_index(SimpleNamespace(**collections))
+
+        self.assertEqual(superadmins.documents, [legacy_document])
+        self.assertEqual(superadmins.dropped_indexes, [])
+        self.assertEqual(
+            superadmins.indexes[0]["name"],
+            "email_1",
+        )
+        self.assertIn(
+            (
+                [("username", 1)],
+                {"unique": True, "name": "superadmin_username_unique"},
+            ),
+            superadmins.created_indexes,
+        )
 
     async def _request(self, app, method, path, token, body=None):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -241,14 +308,17 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("accept_token_hash", pending)
         self.assertEqual(pending["subscription_expires_at"], pending["accepted_at"] + timedelta(days=30))
 
-    async def test_login_uses_superadmin_first_and_rejects_pending_admin(self):
+    async def test_login_separates_superadmin_username_from_admin_email(self):
         app, cols = self._app()
-        cols.superadmins.documents[0]["email"] = "same@example.com"
         cols.admins.documents[0]["email"] = "same@example.com"
         cols.admins.documents[0]["password_hash"] = "admin-hash"
         cols.superadmins.documents[0]["password_hash"] = "superadmin-hash"
         with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=True)):
             root = await self._request(
+                app, "POST", "/auth/login", self.admin_token,
+                {"username": " ROOT-USER ", "password": "pass"},
+            )
+            admin = await self._request(
                 app, "POST", "/auth/login", self.admin_token,
                 {"email": "same@example.com", "password": "pass"},
             )
@@ -259,6 +329,10 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(root.status_code, 200)
         self.assertEqual(root.json()["user"]["role"], "superadmin")
+        self.assertEqual(root.json()["user"]["username"], "root-user")
+        self.assertNotIn("email", root.json()["user"])
+        self.assertEqual(admin.status_code, 200)
+        self.assertEqual(admin.json()["user"]["role"], "admin")
         self.assertEqual(pending.status_code, 403)
         self.assertEqual(pending.json()["error"], "account_pending")
         self.assertIn("attente", pending.json()["detail"])
@@ -271,6 +345,43 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(suspended.status_code, 403)
         self.assertEqual(suspended.json()["error"], "account_suspended")
+
+    async def test_superadmin_invalid_username_and_password_return_same_error(self):
+        app, _ = self._app()
+        with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=False)):
+            wrong_password = await self._request(
+                app,
+                "POST",
+                "/auth/login",
+                self.admin_token,
+                {"username": "root-user", "password": "invalid"},
+            )
+            wrong_username = await self._request(
+                app,
+                "POST",
+                "/auth/login",
+                self.admin_token,
+                {"username": "missing-user", "password": "invalid"},
+            )
+
+        self.assertEqual(wrong_password.status_code, 401)
+        self.assertEqual(wrong_username.status_code, 401)
+        self.assertEqual(wrong_username.json(), wrong_password.json())
+
+    async def test_superadmin_login_does_not_accept_email_identifier(self):
+        app, cols = self._app()
+        cols.superadmins.documents[0]["email"] = "root@example.test"
+        with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=True)):
+            response = await self._request(
+                app,
+                "POST",
+                "/auth/login",
+                self.admin_token,
+                {"email": "root@example.test", "password": "invalid"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["error"], "invalid_email_or_password")
 
     async def test_admin_login_returns_admin_role(self):
         app, cols = self._app()
@@ -288,6 +399,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_create_admin_keeps_secrets_out_of_response_and_returns_failed_mail_link(self):
         app, cols = self._app()
+        cols.superadmins.documents[0]["username"] = "new.admin@example.com"
         with patch("app.routers.admin_management.hash_password_async", new=AsyncMock(return_value="stored-hash")), \
              patch("app.routers.admin_management.send_admin_credentials", new=AsyncMock(return_value=False)):
             response = await self._request(
@@ -371,6 +483,8 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked.json()["error"], "password_change_required")
         self.assertEqual(changed.status_code, 200)
         self.assertEqual(farmer_change.status_code, 403)
+        self.assertEqual(me.json()["username"], "root-user")
+        self.assertNotIn("email", me.json())
 
     async def test_subscription_request_is_rejected_when_another_is_pending(self):
         app, _ = self._app()

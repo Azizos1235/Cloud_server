@@ -89,10 +89,7 @@ async def create_admin(
 ):
     cols = request.app.state.cols
     email = str(body.email).strip().lower()
-    if (
-        await cols.admins.find_one({"email": email}, {"_id": 1})
-        or await cols.superadmins.find_one({"email": email}, {"_id": 1})
-    ):
+    if await cols.admins.find_one({"email": email}, {"_id": 1}):
         raise api_error(409, "email_taken", "Cette adresse e-mail est déjà utilisée.")
 
     now = datetime.now(timezone.utc)

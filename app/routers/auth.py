@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from bson import ObjectId
 from bson.errors import InvalidId
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from jwt import InvalidTokenError
 from pymongo import ReturnDocument
 
@@ -33,6 +33,20 @@ log = logging.getLogger(__name__)
 class LoginIn(BaseModel):
     email: str
     password: str
+
+
+class AuthLoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str | None = None
+    email: str | None = None
+    password: str
+
+    @model_validator(mode="after")
+    def require_one_login_identifier(self):
+        if (self.username is None) == (self.email is None):
+            raise ValueError("Provide either username or email")
+        return self
 
 
 class EleveurRegisterIn(BaseModel):
@@ -134,13 +148,20 @@ def _eleveur_name_matches(eleveur: dict, name: str) -> bool:
 
 
 def _public_user(document: dict, role: str) -> dict:
-    user = {
-        "id": sid(document["_id"]),
-        "name": document.get("name"),
-        "role": role,
-    }
-    if role != "eleveur":
-        user["email"] = document["email"]
+    if role == "superadmin":
+        user = {
+            "id": sid(document["_id"]),
+            "username": document["username"],
+            "role": role,
+        }
+    else:
+        user = {
+            "id": sid(document["_id"]),
+            "name": document.get("name"),
+            "role": role,
+        }
+        if role != "eleveur":
+            user["email"] = document["email"]
     if role == "eleveur":
         user["admin_id"] = sid(document.get("admin_id"))
     if role == "admin":
@@ -170,18 +191,24 @@ async def _login(request: Request, role: str, body: LoginIn):
 
 
 @router.post("/login")
-async def login(body: LoginIn, request: Request, _: None = Depends(rate_limit)):
+async def login(body: AuthLoginIn, request: Request, _: None = Depends(rate_limit)):
     cols = request.app.state.cols
-    email = _email(body.email)
-    user = await cols.superadmins.find_one({"email": email})
-    role = "superadmin"
-    if user is None:
+    if body.username is not None:
+        username = body.username.strip().lower()
+        user = await cols.superadmins.find_one({"username": username})
+        role = "superadmin"
+        invalid_credentials = "Invalid username or password"
+    elif body.email is not None:
+        email = _email(body.email)
         user = await cols.admins.find_one({"email": email})
         role = "admin"
+        invalid_credentials = "Invalid email or password"
+    else:
+        raise HTTPException(422, "Invalid login request")
     if user is None or not await verify_password_async(
         body.password, user.get("password_hash", "")
     ):
-        raise HTTPException(401, "Invalid email or password")
+        raise HTTPException(401, invalid_credentials)
     if role == "admin":
         account_status = user.get("status", "active")
         if account_status == "pending":
