@@ -11,6 +11,7 @@ class Cols:
     def __init__(self, db):
         self.admins = db["admins"]
         self.eleveurs = db["eleveurs"]
+        self.superadmins = db["superadmin"]
         self.superusers = db["superusers"]
         self.invites = db["invites"]
         self.qr_tokens = db["qr_tokens"]
@@ -59,6 +60,7 @@ async def ensure_index(cols: Cols):
 
     specs = [
         (cols.admins,   [("email", 1)], {"unique": True}),
+        (cols.superadmins, [("email", 1)], {"unique": True}),
         (cols.superusers, [("email", 1)], {"unique": True}),
         (cols.invites, [("code_hash", 1)], {"unique": True}),
         (cols.invites, [("admin_id", 1)], {}),
@@ -79,6 +81,18 @@ async def ensure_index(cols: Cols):
         (cols.tasks, [("eleveur_id", 1), ("status", 1), ("due_at", 1)], {}),
         (cols.tasks, [("admin_id", 1), ("created_at", -1)], {}),
         (cols.subscription_requests, [("status", 1), ("created_at", -1)], {}),
+        (
+            cols.subscription_requests,
+            [("admin_id", 1)],
+            {
+                "unique": True,
+                "partialFilterExpression": {
+                    "status": "pending",
+                    "admin_name": {"$exists": True},
+                },
+                "name": "pending_subscription_request_per_admin",
+            },
+        ),
         (cols.daily,    [("cow_id", 1), ("date", -1)], {}),
         (cols.daily,    [("rfid", 1), ("date", -1)],
          {"unique": True, "partialFilterExpression": {"rfid": {"$type": "string"}}}),

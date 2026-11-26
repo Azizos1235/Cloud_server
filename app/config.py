@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     mongo_uri: str
     mongo_db: str = "farm"
     jwt_secret: str                                        # same secret as the auth backend
+    public_url: str = ""
+    brevo_api_key: str = ""
+    brevo_sender: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
     jwt_expire_hours: int = 168
     eleveur_jwt_expire_hours: int = 8760
     superuser_email: str = ""

@@ -4,12 +4,26 @@ import unicodedata
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from bson import ObjectId
+from bson.errors import InvalidId
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from jwt import InvalidTokenError
 from pymongo import ReturnDocument
 
-from app.deps import _bearer_token, get_actor_allow_expired, get_superuser, rate_limit
-from app.security import create_access_token, decode_access_token, hash_password, verify_password
+from app.deps import (
+    _bearer_token,
+    get_actor_allow_expired,
+    get_actor_for_password_change,
+    get_superuser,
+    rate_limit,
+)
+from app.errors import api_error
+from app.security import (
+    create_access_token,
+    decode_access_token,
+    hash_password_async,
+    verify_password_async,
+)
 from app.utils import sid
 
 router = APIRouter(prefix="/auth")
@@ -132,15 +146,48 @@ def _public_user(document: dict, role: str) -> dict:
     if role == "admin":
         user["must_change_password"] = document.get("must_change_password", False)
         user["subscription_expires_at"] = document.get("subscription_expires_at")
+    if role == "superadmin":
+        user["must_change_password"] = document.get("must_change_password", False)
     return user
 
 
 async def _login(request: Request, role: str, body: LoginIn):
     cols = request.app.state.cols
-    collection = cols.admins if role == "admin" else cols.eleveurs if role == "eleveur" else cols.superusers
+    collection = (
+        cols.admins if role == "admin"
+        else cols.eleveurs if role == "eleveur"
+        else cols.superusers
+    )
     user = await collection.find_one({"email": _email(body.email)})
-    if user is None or not verify_password(body.password, user.get("password_hash", "")):
+    if user is None or not await verify_password_async(
+        body.password, user.get("password_hash", "")
+    ):
         raise HTTPException(401, "Invalid email or password")
+    return {
+        "token": create_access_token(str(user["_id"]), role),
+        "user": _public_user(user, role),
+    }
+
+
+@router.post("/login")
+async def login(body: LoginIn, request: Request, _: None = Depends(rate_limit)):
+    cols = request.app.state.cols
+    email = _email(body.email)
+    user = await cols.superadmins.find_one({"email": email})
+    role = "superadmin"
+    if user is None:
+        user = await cols.admins.find_one({"email": email})
+        role = "admin"
+    if user is None or not await verify_password_async(
+        body.password, user.get("password_hash", "")
+    ):
+        raise HTTPException(401, "Invalid email or password")
+    if role == "admin":
+        account_status = user.get("status", "active")
+        if account_status == "pending":
+            raise api_error(403, "account_pending", "Votre compte est en attente d’activation.")
+        if account_status == "suspended":
+            raise api_error(403, "account_suspended", "Votre compte est suspendu.")
     return {
         "token": create_access_token(str(user["_id"]), role),
         "user": _public_user(user, role),
@@ -302,11 +349,22 @@ async def auth_me(request: Request):
     except InvalidTokenError:
         raise HTTPException(401, "Invalid or expired token")
 
-    if claims.get("role") == "superuser":
-        actor = await get_superuser(request)
-        collection_name = "superusers"
+    if claims.get("role") in ("superuser", "superadmin"):
+        role = claims["role"]
+        collection_name = "superusers" if role == "superuser" else "superadmins"
+        if role == "superuser":
+            actor = await get_superuser(request)
+        else:
+            subject = claims.get("sub")
+            try:
+                user_id = ObjectId(subject)
+            except (InvalidId, TypeError):
+                raise HTTPException(401, "Invalid token")
+            if not await request.app.state.cols.superadmins.find_one({"_id": user_id}):
+                raise HTTPException(401, "Invalid token")
+            actor = {"id": user_id, "role": role}
     else:
-        actor = await get_actor_allow_expired(request)
+        actor = await get_actor_for_password_change(request)
         collection_name = "admins" if actor["role"] == "admin" else "eleveurs"
 
     cols = request.app.state.cols
@@ -321,18 +379,24 @@ async def auth_me(request: Request):
 async def change_password(
     body: ChangePasswordIn,
     request: Request,
-    actor: dict = Depends(get_actor_allow_expired),
+    actor: dict = Depends(get_actor_for_password_change),
 ):
-    if actor["role"] != "admin":
-        raise HTTPException(403, "Admin access required")
+    if actor["role"] not in ("admin", "superadmin"):
+        raise api_error(403, "wrong_role", "Seuls un administrateur ou un superadministrateur peuvent changer ce mot de passe.")
     cols = request.app.state.cols
-    admin = await cols.admins.find_one({"_id": actor["id"]})
+    collection = cols.admins if actor["role"] == "admin" else cols.superadmins
+    admin = await collection.find_one({"_id": actor["id"]})
     if admin is None:
         raise HTTPException(401, "Invalid token")
-    if not verify_password(body.current_password, admin.get("password_hash", "")):
+    if not await verify_password_async(
+        body.current_password, admin.get("password_hash", "")
+    ):
         raise HTTPException(401, "Invalid current password")
-    await cols.admins.update_one(
+    await collection.update_one(
         {"_id": actor["id"]},
-        {"$set": {"password_hash": hash_password(body.new_password), "must_change_password": False}},
+        {"$set": {
+            "password_hash": await hash_password_async(body.new_password),
+            "must_change_password": False,
+        }},
     )
     return {"ok": True}

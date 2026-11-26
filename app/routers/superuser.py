@@ -8,7 +8,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.config import settings
 from app.deps import get_superuser
-from app.security import hash_password, new_temporary_password
+from app.security import hash_password_async, new_temporary_password
 from app.utils import extended_subscription, is_subscription_expired, sid, to_oid
 
 router = APIRouter(prefix="/superuser")
@@ -85,7 +85,7 @@ async def approve_request(
             "name": signup["name"],
             "email": signup["email"],
             "phone": signup.get("phone"),
-            "password_hash": hash_password(temporary_password),
+            "password_hash": await hash_password_async(temporary_password),
             "must_change_password": True,
             "subscription_expires_at": now + timedelta(
                 days=body.months * settings.subscription_days_per_month
@@ -211,7 +211,10 @@ async def reset_admin_password(
     temporary_password = new_temporary_password()
     result = await cols.admins.update_one(
         {"_id": oid},
-        {"$set": {"password_hash": hash_password(temporary_password), "must_change_password": True}},
+        {"$set": {
+            "password_hash": await hash_password_async(temporary_password),
+            "must_change_password": True,
+        }},
     )
     if result.matched_count == 0:
         raise HTTPException(404, "Admin not found")

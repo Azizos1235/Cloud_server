@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request
 from jwt import InvalidTokenError
 
 from app.cow_ids import normalize_cow_identifier, resolve_cow_id
+from app.errors import api_error
 from app.security import decode_access_token
 from app.utils import is_subscription_expired
 
@@ -21,16 +22,22 @@ def _bearer_token(request: Request) -> str:
     return token.strip()
 
 
-async def _load_actor(cols, token: str, *, allow_expired: bool, allow_password_change: bool = False):
+async def _load_actor(
+    cols,
+    token: str,
+    *,
+    allow_expired: bool,
+    allow_password_change: bool = False,
+):
     try:
         claims = decode_access_token(token)
     except InvalidTokenError:
         raise HTTPException(401, "Invalid or expired token")
 
     role = claims.get("role")
-    if role == "superuser":
-        raise HTTPException(403, "Superuser tokens cannot access this endpoint")
     if role not in ("admin", "eleveur"):
+        if role in ("superadmin", "superuser"):
+            raise api_error(403, "wrong_role", "Ce rôle n’est pas autorisé pour cette opération.")
         raise HTTPException(401, "Invalid token")
     subject = claims.get("sub")
     if not isinstance(subject, str):
@@ -46,10 +53,18 @@ async def _load_actor(cols, token: str, *, allow_expired: bool, allow_password_c
         raise HTTPException(401, "Invalid token")
 
     if role == "admin":
+        if user.get("status", "active") == "pending":
+            raise api_error(403, "account_pending", "Votre compte est en attente d’activation.")
+        if user.get("status", "active") == "suspended":
+            raise api_error(403, "account_suspended", "Votre compte est suspendu.")
         if not allow_password_change and user.get("must_change_password", False):
-            raise HTTPException(403, "Password change required")
+            raise api_error(
+                403,
+                "password_change_required",
+                "Veuillez modifier votre mot de passe avant de continuer.",
+            )
         if not allow_expired and is_subscription_expired(user.get("subscription_expires_at")):
-            raise HTTPException(402, "Subscription expired")
+            raise api_error(402, "subscription_expired", "Votre abonnement a expiré.")
         admin_id = user_id
     else:
         admin_id = user.get("admin_id")
@@ -58,8 +73,12 @@ async def _load_actor(cols, token: str, *, allow_expired: bool, allow_password_c
         admin = await cols.admins.find_one({"_id": admin_id})
         if admin is None:
             raise HTTPException(401, "Invalid token")
+        if admin.get("status", "active") == "pending":
+            raise api_error(403, "account_pending", "Le compte administrateur est en attente d’activation.")
+        if admin.get("status", "active") == "suspended":
+            raise api_error(403, "account_suspended", "Le compte administrateur est suspendu.")
         if not allow_expired and is_subscription_expired(admin.get("subscription_expires_at")):
-            raise HTTPException(402, "Subscription expired")
+            raise api_error(402, "subscription_expired", "L’abonnement de votre administrateur a expiré.")
 
     return {"id": user_id, "role": role, "admin_id": admin_id}
 
@@ -70,8 +89,33 @@ async def get_actor(request: Request):
 
 async def get_actor_allow_expired(request: Request):
     return await _load_actor(
-        request.app.state.cols, _bearer_token(request), allow_expired=True, allow_password_change=True
+        request.app.state.cols, _bearer_token(request), allow_expired=True
     )
+
+
+async def get_actor_for_password_change(request: Request):
+    token = _bearer_token(request)
+    try:
+        claims = decode_access_token(token)
+    except InvalidTokenError:
+        raise HTTPException(401, "Invalid or expired token")
+    if claims.get("role") != "superadmin":
+        return await _load_actor(
+            request.app.state.cols,
+            token,
+            allow_expired=True,
+            allow_password_change=True,
+        )
+    subject = claims.get("sub")
+    if not isinstance(subject, str):
+        raise HTTPException(401, "Invalid token")
+    try:
+        user_id = ObjectId(subject)
+    except (InvalidId, TypeError):
+        raise HTTPException(401, "Invalid token")
+    if not await request.app.state.cols.superadmins.find_one({"_id": user_id}):
+        raise HTTPException(401, "Invalid token")
+    return {"id": user_id, "role": "superadmin"}
 
 
 async def get_superuser(request: Request):
@@ -94,9 +138,35 @@ async def get_superuser(request: Request):
     return {"id": user_id, "role": "superuser"}
 
 
+async def get_superadmin(request: Request):
+    try:
+        claims = decode_access_token(_bearer_token(request))
+    except InvalidTokenError:
+        raise HTTPException(401, "Invalid or expired token")
+    if claims.get("role") != "superadmin":
+        raise api_error(403, "wrong_role", "Accès réservé au superadministrateur.")
+    subject = claims.get("sub")
+    if not isinstance(subject, str):
+        raise HTTPException(401, "Invalid token")
+    try:
+        user_id = ObjectId(subject)
+    except (InvalidId, TypeError):
+        raise HTTPException(401, "Invalid token")
+    admin = await request.app.state.cols.superadmins.find_one({"_id": user_id})
+    if admin is None:
+        raise HTTPException(401, "Invalid token")
+    if admin.get("must_change_password", False):
+        raise api_error(
+            403,
+            "password_change_required",
+            "Veuillez modifier votre mot de passe avant de continuer.",
+        )
+    return {"id": user_id, "role": "superadmin"}
+
+
 async def admin_only(actor: dict = Depends(get_actor)):
     if actor["role"] != "admin":
-        raise HTTPException(403, "Admin access required")
+        raise api_error(403, "wrong_role", "Cette opération est réservée aux administrateurs.")
     return actor
 
 

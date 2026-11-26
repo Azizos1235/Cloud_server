@@ -1,6 +1,8 @@
 import hashlib
+import hmac
 import logging
 import secrets
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -23,9 +25,27 @@ def hash_password(password: str) -> str:
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
-        return bcrypt.checkpw(_bcrypt_input(password), password_hash.encode("ascii"))
+        encoded_hash = password_hash.encode("ascii")
+        password_bytes = password.encode("utf-8")
+        if len(password_bytes) <= 72 and bcrypt.checkpw(password_bytes, encoded_hash):
+            return True
+        return bcrypt.checkpw(_bcrypt_input(password), encoded_hash)
     except (AttributeError, UnicodeEncodeError, ValueError):
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+def hash_accept_token(token: str) -> str:
+    return hmac.new(
+        settings.jwt_secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 def create_access_token(user_id: str, role: str) -> str:
@@ -55,7 +75,7 @@ async def ensure_bootstrap_superuser(cols) -> None:
     document = {
         "name": email.split("@", 1)[0],
         "email": email,
-        "password_hash": hash_password(settings.superuser_password),
+        "password_hash": await hash_password_async(settings.superuser_password),
         "created_at": datetime.now(timezone.utc),
     }
     try:
@@ -86,7 +106,7 @@ async def ensure_default_admin(cols):
     document = {
         "name": settings.default_admin_name,
         "email": email,
-        "password_hash": hash_password(password),
+        "password_hash": await hash_password_async(password),
         "phone": None,
         "must_change_password": False,
         "subscription_expires_at": now + timedelta(
