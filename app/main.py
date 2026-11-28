@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import logging
 import re
 import unicodedata
 from contextlib import asynccontextmanager
@@ -7,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pymongo import AsyncMongoClient
+from pymongo.errors import PyMongoError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
 
@@ -35,18 +37,37 @@ from app.security import (
     migrate_legacy_superusers,
 )
 
+log = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    client = AsyncMongoClient(settings.mongo_uri, tz_aware=True)
-    cols = Cols(client[settings.mongo_db])
-    app.state.cols = cols
-    await ensure_index(cols)
-    await migrate_legacy_superusers(cols)
-    await ensure_bootstrap_superadmin(cols)
-    default_admin_id = await ensure_default_admin(cols)
-    if default_admin_id is not None:
-        await adopt_orphans(cols, default_admin_id)
+    client = None
+    try:
+        client = AsyncMongoClient(settings.mongo_uri, tz_aware=True)
+        cols = Cols(client[settings.mongo_db])
+        app.state.cols = cols
+        await ensure_index(cols)
+        await migrate_legacy_superusers(cols)
+        await ensure_bootstrap_superadmin(cols)
+        default_admin_id = await ensure_default_admin(cols)
+        if default_admin_id is not None:
+            await adopt_orphans(cols, default_admin_id)
+    except PyMongoError as error:
+        log.error(
+            "superadmin account present: unknown; bootstrap: skipped "
+            "(MongoDB unavailable)."
+        )
+        log.error(
+            "MongoDB startup/bootstrap failed (%s); check MONGO_URI, MONGO_DB, "
+            "and network access.",
+            type(error).__name__,
+        )
+        if client is not None:
+            await client.close()
+        raise RuntimeError(
+            "MongoDB startup failed; check MONGO_URI, MONGO_DB, and network access."
+        ) from None
     queues = [(settings.daily_queue, handle_daily),
               (settings.realtime_queue, handle_realtime),
               (settings.dispatch_queue, handle_dispatch)]

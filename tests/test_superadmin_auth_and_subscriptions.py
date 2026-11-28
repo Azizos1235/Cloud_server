@@ -221,6 +221,23 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(feeders_router)
         return app, cols
 
+    def _bootstrap_settings(
+        self,
+        *,
+        username="root-user",
+        password="test-bootstrap-password",
+        reset=False,
+        legacy_email="",
+        legacy_password="",
+    ):
+        return SimpleNamespace(
+            superadmin_username=username,
+            superadmin_password=password,
+            superadmin_reset_password=reset,
+            superuser_email=legacy_email,
+            superuser_password=legacy_password,
+        )
+
     async def test_feeders_are_tenant_scoped_and_refill_validates_capacity(self):
         app, cols = self._app()
         cols.feeders.documents.extend([
@@ -578,19 +595,134 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mixed_case.json()["user"]["role"], "superadmin")
         self.assertEqual(wrong_password.status_code, 401)
 
-    async def test_bootstrap_logs_superadmin_presence_without_credentials(self):
-        cols = SimpleNamespace(superadmins=FakeCollection())
-        empty_settings = SimpleNamespace(superuser_email="", superuser_password="")
-        with patch("app.security.settings", empty_settings):
+    async def test_bootstrap_creates_username_only_account_that_logs_in(self):
+        app, cols = self._app()
+        cols.superadmins.documents.clear()
+        configured = self._bootstrap_settings()
+        with patch("app.security.settings", configured):
             with self.assertLogs("app.security", level="INFO") as captured:
                 await ensure_bootstrap_superadmin(cols)
-        self.assertIn("superadmin account present: no", captured.output[0])
 
-        cols.superadmins.documents.append({"_id": self.superadmin_id})
+        account = cols.superadmins.documents[0]
+        self.assertEqual(account["username"], "root-user")
+        self.assertEqual(account["role"], "superadmin")
+        self.assertTrue(account["must_change_password"])
+        self.assertNotIn("email", account)
+        self.assertIn(
+            "superadmin account present: yes; bootstrap: created",
+            captured.output[-1],
+        )
+
+        mixed_case = await self._request(
+            app, "POST", "/auth/login", None,
+            {"username": " ROOT-USER ", "password": configured.superadmin_password},
+        )
+        admin_login = await self._request(
+            app, "POST", "/auth/admin/login", None,
+            {"username": " ROOT-USER ", "password": configured.superadmin_password},
+        )
+        self.assertEqual(mixed_case.status_code, 200)
+        self.assertEqual(admin_login.status_code, 200)
+        for response in (mixed_case, admin_login):
+            self.assertEqual(response.json()["user"]["role"], "superadmin")
+            self.assertTrue(response.json()["user"]["must_change_password"])
+
+        wrong_password = await self._request(
+            app, "POST", "/auth/login", None,
+            {"username": "root-user", "password": "incorrect-test-password"},
+        )
+        self.assertEqual(wrong_password.status_code, 401)
+
+    async def test_bootstrap_restart_does_not_overwrite_password_unless_reset(self):
+        _, cols = self._app()
+        cols.superadmins.documents.clear()
+        original = self._bootstrap_settings()
+        with patch("app.security.settings", original):
+            await ensure_bootstrap_superadmin(cols)
+            original_hash = cols.superadmins.documents[0]["password_hash"]
+            await ensure_bootstrap_superadmin(cols)
+        self.assertEqual(
+            cols.superadmins.documents[0]["password_hash"],
+            original_hash,
+        )
+        self.assertTrue(
+            verify_password(original.superadmin_password, original_hash)
+        )
+
+        reset = self._bootstrap_settings(
+            password="different-bootstrap-password",
+            reset=True,
+        )
+        with patch("app.security.settings", reset):
+            with self.assertLogs("app.security", level="INFO") as captured:
+                await ensure_bootstrap_superadmin(cols)
+        account = cols.superadmins.documents[0]
+        self.assertNotEqual(account["password_hash"], original_hash)
+        self.assertFalse(
+            verify_password(
+                original.superadmin_password,
+                account["password_hash"],
+            )
+        )
+        self.assertTrue(
+            verify_password(
+                reset.superadmin_password,
+                account["password_hash"],
+            )
+        )
+        self.assertTrue(account["must_change_password"])
+        self.assertIn("SUPERADMIN_RESET_PASSWORD is enabled", "\n".join(captured.output))
+        self.assertIn("bootstrap: reset", captured.output[-1])
+
+    async def test_bootstrap_uses_legacy_values_when_new_variables_are_blank(self):
+        _, cols = self._app()
+        cols.superadmins.documents.clear()
+        configured = self._bootstrap_settings(
+            username="",
+            password="",
+            legacy_email=" Legacy-Root ",
+            legacy_password="legacy-bootstrap-password",
+        )
+        with patch("app.security.settings", configured):
+            await ensure_bootstrap_superadmin(cols)
+
+        account = cols.superadmins.documents[0]
+        self.assertEqual(account["username"], "legacy-root")
+        self.assertNotIn("email", account)
+        self.assertTrue(
+            verify_password(configured.superuser_password, account["password_hash"])
+        )
+
+    async def test_bootstrap_skips_invalid_credentials_without_crashing(self):
+        for username, password in (
+            ("ru", "long-enough-bootstrap-password"),
+            ("root user", "long-enough-bootstrap-password"),
+            ("root-user", "short"),
+        ):
+            with self.subTest(username=username, password_length=len(password)):
+                _, cols = self._app()
+                cols.superadmins.documents.clear()
+                configured = self._bootstrap_settings(
+                    username=username,
+                    password=password,
+                )
+                with patch("app.security.settings", configured):
+                    with self.assertLogs("app.security", level="INFO") as captured:
+                        await ensure_bootstrap_superadmin(cols)
+                self.assertEqual(cols.superadmins.documents, [])
+                self.assertIn("superadmin account present: no", captured.output[-1])
+                self.assertIn("bootstrap: skipped", captured.output[-1])
+
+    async def test_bootstrap_logs_existing_account_when_configuration_missing(self):
+        _, cols = self._app()
+        empty_settings = self._bootstrap_settings(username="", password="")
         with patch("app.security.settings", empty_settings):
             with self.assertLogs("app.security", level="INFO") as captured:
                 await ensure_bootstrap_superadmin(cols)
-        self.assertIn("superadmin account present: yes", captured.output[0])
+        self.assertIn(
+            "superadmin account present: yes; bootstrap: skipped",
+            captured.output[-1],
+        )
 
     async def test_superadmin_invalid_username_and_password_return_same_error(self):
         app, _ = self._app()
