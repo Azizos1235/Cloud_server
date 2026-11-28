@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
 aio-pika
+pika
 pymongo>=4.13
 pydantic-settings
 httpx

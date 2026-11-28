@@ -216,6 +216,43 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(superuser_router)
         return app, cols
 
+    async def test_contract_shapes_for_login_profile_stats_and_requests(self):
+        app, _ = self._app()
+        profile = await self._request(
+            app, "GET", "/auth/me", self.superadmin_token
+        )
+        self.assertEqual(profile.status_code, 200, profile.text)
+        profile_user = profile.json()
+        self.assertEqual(profile_user["role"], "superadmin")
+        self.assertIn("must_change_password", profile_user)
+
+        stats = await self._request(
+            app, "GET", "/superuser/admins", self.superadmin_token
+        )
+        self.assertEqual(stats.status_code, 200, stats.text)
+        self.assertIn("eleveurs_count", stats.json()[0])
+        self.assertIn("cows_count", stats.json()[0])
+
+        requests = await self._request(
+            app, "GET", "/superuser/requests", self.superadmin_token
+        )
+        self.assertEqual(requests.status_code, 200, requests.text)
+        item = requests.json()[0]
+        self.assertEqual(
+            set(item),
+            {
+                "id",
+                "type",
+                "name",
+                "email",
+                "phone",
+                "message",
+                "status",
+                "created_at",
+                "admin_id",
+            },
+        )
+
     async def test_startup_indexing_leaves_legacy_superadmin_document_and_index_untouched(self):
         legacy_document = {
             "_id": self.superadmin_id,
