@@ -21,8 +21,10 @@ from app.security import (
     create_access_token,
     decode_access_token,
     hash_password_async,
+    new_temporary_password,
     verify_password_async,
 )
+from app.services.audit import write_audit_entry
 from app.utils import sid
 
 router = APIRouter(prefix="/auth")
@@ -105,6 +107,10 @@ class ChangePasswordIn(BaseModel):
     new_password: str = Field(min_length=8)
 
 
+class ForgotPasswordIn(BaseModel):
+    username_or_email: str = Field(min_length=1, max_length=254)
+
+
 def _email(value: str) -> str:
     return value.strip().lower()
 
@@ -160,6 +166,7 @@ def _public_user(document: dict, role: str) -> dict:
         user = {
             "id": sid(document["_id"]),
             "name": document.get("name"),
+            "phone": document.get("phone"),
             "role": role,
         }
         if role != "eleveur":
@@ -169,14 +176,28 @@ def _public_user(document: dict, role: str) -> dict:
     if role == "admin":
         user["must_change_password"] = document.get("must_change_password", False)
         user["subscription_expires_at"] = document.get("subscription_expires_at")
+        user["last_login_at"] = document.get("last_login_at")
     return user
 
 
 def _login_result(user: dict, role: str) -> dict:
     return {
-        "token": create_access_token(str(user["_id"]), role),
+        "token": create_access_token(
+            str(user["_id"]),
+            role,
+            user.get("token_version", 0),
+        ),
         "user": _public_user(user, role),
     }
+
+
+async def _record_admin_login(cols, user: dict) -> None:
+    last_login_at = datetime.now(timezone.utc)
+    await cols.admins.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"last_login_at": last_login_at}},
+    )
+    user["last_login_at"] = last_login_at
 
 
 def _check_admin_login_status(user: dict) -> None:
@@ -229,6 +250,7 @@ async def login(body: AuthLoginIn, request: Request, _: None = Depends(rate_limi
         raise HTTPException(401, invalid_credentials)
     if role == "admin":
         _check_admin_login_status(user)
+        await _record_admin_login(cols, user)
     return _login_result(user, role)
 
 
@@ -250,6 +272,7 @@ async def admin_login(body: AuthLoginIn, request: Request, _: None = Depends(rat
         raise HTTPException(401, invalid_credentials)
     if role == "admin":
         _check_admin_login_status(user)
+        await _record_admin_login(cols, user)
     return _login_result(user, role)
 
 
@@ -262,6 +285,58 @@ async def superuser_login(body: LoginIn, request: Request, _: None = Depends(rat
     ):
         raise HTTPException(401, "Invalid email or password")
     return _login_result(superadmin, "superadmin")
+
+
+@router.post("/forgot-password", status_code=202)
+async def forgot_password(
+    body: ForgotPasswordIn,
+    request: Request,
+    _: None = Depends(rate_limit),
+):
+    identifier = body.username_or_email.strip().lower()
+    admin = await request.app.state.cols.admins.find_one(
+        {"$or": [{"email": identifier}, {"username": identifier}]}
+    )
+    if admin is not None:
+        cols = request.app.state.cols
+        pending = await cols.subscription_requests.find_one(
+            {
+                "admin_id": admin["_id"],
+                "type": "password_reset",
+                "status": "pending",
+                "payload": {"old": {}, "new": {}},
+                "message": None,
+            },
+            {"_id": 1},
+        )
+        if pending is None:
+            now = datetime.now(timezone.utc)
+            await cols.subscription_requests.insert_one(
+                {
+                    "type": "password_reset",
+                    "name": admin.get("name"),
+                    "email": admin.get("email"),
+                    "phone": admin.get("phone"),
+                    "message": None,
+                    "admin_id": admin["_id"],
+                    "payload": {"old": {}, "new": {}},
+                    "status": "pending",
+                    "created_at": now,
+                    "decided_at": None,
+                }
+            )
+            await write_audit_entry(
+                cols,
+                actor_id=admin["_id"],
+                action="password_reset.requested",
+                admin_id=admin["_id"],
+            )
+    return {
+        "message": (
+            "If the account exists, a password reset request has been sent "
+            "to the superadmin."
+        )
+    }
 
 
 @router.post("/eleveur/register", status_code=201)

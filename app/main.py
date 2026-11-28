@@ -26,6 +26,7 @@ from app.routers import (
     feeders,
     invites,
     profiles,
+    requests,
     subscription,
     superuser,
     tasks,
@@ -128,6 +129,7 @@ async def validation_error(_: Request, exc: RequestValidationError):
 
 app.include_router(cows.router)
 app.include_router(auth.router)
+app.include_router(requests.router)
 app.include_router(invites.router)
 app.include_router(eleveurs.router)
 app.include_router(tasks.router)

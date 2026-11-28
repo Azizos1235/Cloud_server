@@ -22,6 +22,7 @@ from app.routers.admin_management import router as admin_router
 from app.routers.auth import router as auth_router
 from app.routers.invites import router as invites_router
 from app.routers.feeders import router as feeders_router
+from app.routers.requests import router as requests_router
 from app.routers.superuser import router as superuser_router
 from app.security import (
     create_access_token,
@@ -199,6 +200,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": self.now,
                 "resolved_at": None,
             }]),
+            audit_log=FakeCollection(),
             legacy_superusers=FakeCollection(),
             profiles=FakeCollection(),
             invites=FakeCollection(),
@@ -216,6 +218,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[rate_limit] = lambda: None
         app.include_router(admin_router)
         app.include_router(auth_router)
+        app.include_router(requests_router)
         app.include_router(invites_router)
         app.include_router(superuser_router)
         app.include_router(feeders_router)
@@ -358,6 +361,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                 "profiles",
                 "alerts",
                 "feeders",
+                "audit_log",
             )
         }
         collections["superadmins"] = superadmins
@@ -411,6 +415,12 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             ("GET", "/superuser/admins", None),
             ("POST", f"/superuser/admins/{self.admin_id}/renew", {"months": 1}),
             ("POST", f"/superuser/admins/{self.admin_id}/reset-password", None),
+            ("GET", f"/superuser/admins/{self.admin_id}", None),
+            ("PATCH", f"/superuser/admins/{self.admin_id}", {"name": "Changed"}),
+            ("POST", f"/superuser/admins/{self.admin_id}/suspend", None),
+            ("POST", f"/superuser/admins/{self.admin_id}/unsuspend", None),
+            ("POST", f"/superuser/admins/{self.admin_id}/revoke-sessions", None),
+            ("GET", "/superuser/audit-log", None),
             ("DELETE", f"/superuser/admins/{self.admin_id}?confirm=true", None),
         ]
         for method, path, body in routes:
@@ -570,6 +580,232 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(response.status_code, 401)
+
+    async def test_suspend_blocks_login_and_existing_tokens_then_unsuspend_restores_access(self):
+        app, cols = self._app()
+        suspended = await self._request(
+            app,
+            "POST",
+            f"/superuser/admins/{self.admin_id}/suspend",
+            self.superadmin_token,
+            {"reason": "review"},
+        )
+        self.assertEqual(suspended.status_code, 200, suspended.text)
+        existing_token = await self._request(
+            app, "GET", "/subscription/me", self.admin_token
+        )
+        with patch(
+            "app.routers.auth.verify_password_async",
+            new=AsyncMock(return_value=True),
+        ):
+            login = await self._request(
+                app,
+                "POST",
+                "/auth/admin/login",
+                None,
+                {"email": self.admin["email"], "password": "test-password"},
+            )
+        self.assertEqual(existing_token.status_code, 403)
+        self.assertEqual(existing_token.json()["error"], "account_suspended")
+        self.assertEqual(login.status_code, 403)
+        self.assertEqual(login.json()["error"], "account_suspended")
+
+        unsuspended = await self._request(
+            app,
+            "POST",
+            f"/superuser/admins/{self.admin_id}/unsuspend",
+            self.superadmin_token,
+        )
+        restored = await self._request(
+            app, "GET", "/subscription/me", self.admin_token
+        )
+        self.assertEqual(unsuspended.status_code, 200)
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(cols.admins.documents[0]["status"], "active")
+
+    async def test_revoke_sessions_invalidates_preexisting_admin_token(self):
+        app, cols = self._app()
+        revoked = await self._request(
+            app,
+            "POST",
+            f"/superuser/admins/{self.admin_id}/revoke-sessions",
+            self.superadmin_token,
+        )
+        protected = await self._request(
+            app, "GET", "/subscription/me", self.admin_token
+        )
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        self.assertEqual(protected.status_code, 401)
+        self.assertEqual(cols.admins.documents[0]["token_version"], 1)
+
+    async def test_admin_edit_validates_and_normalizes_unique_email(self):
+        app, cols = self._app()
+        cols.admins.documents.append({
+            "_id": ObjectId("65a000000000000000000006"),
+            "email": "other@example.com",
+            "name": "Other",
+        })
+        changed = await self._request(
+            app,
+            "PATCH",
+            f"/superuser/admins/{self.admin_id}",
+            self.superadmin_token,
+            {"name": "  Updated Farm  ", "email": "NEW@Example.COM"},
+        )
+        duplicate = await self._request(
+            app,
+            "PATCH",
+            f"/superuser/admins/{self.admin_id}",
+            self.superadmin_token,
+            {"email": " OTHER@example.com "},
+        )
+        invalid = await self._request(
+            app,
+            "PATCH",
+            f"/superuser/admins/{self.admin_id}",
+            self.superadmin_token,
+            {"name": "   "},
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(cols.admins.documents[0]["name"], "Updated Farm")
+        self.assertEqual(cols.admins.documents[0]["email"], "new@example.com")
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(invalid.status_code, 422)
+
+    async def test_admin_details_counts_and_audit_entries_exclude_secrets(self):
+        app, cols = self._app()
+        cols.profiles.documents.append({
+            "_id": ObjectId("65a000000000000000000008"),
+            "admin_id": self.admin_id,
+            "cow_id": "COW-01",
+        })
+        cols.alerts.documents.append({"_id": ObjectId(), "admin_id": self.admin_id})
+        cols.tasks.documents.append({"_id": ObjectId(), "admin_id": self.admin_id})
+        details = await self._request(
+            app, "GET", f"/superuser/admins/{self.admin_id}", self.superadmin_token
+        )
+        edited = await self._request(
+            app,
+            "PATCH",
+            f"/superuser/admins/{self.admin_id}",
+            self.superadmin_token,
+            {"name": "New Name"},
+        )
+        audit = await self._request(
+            app, "GET", f"/superuser/audit-log?admin_id={self.admin_id}", self.superadmin_token
+        )
+        self.assertEqual(details.status_code, 200, details.text)
+        self.assertEqual(
+            details.json()["counts"],
+            {"eleveurs": 1, "cows": 1, "alerts": 1, "tasks": 1},
+        )
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(audit.status_code, 200, audit.text)
+        self.assertEqual(audit.json()["total"], 1)
+        entry = audit.json()["items"][0]
+        self.assertEqual(entry["action"], "admin.edited")
+        self.assertNotIn("password", str(entry).lower())
+        self.assertNotIn("token", str(entry).lower())
+
+    async def test_change_requests_duplicate_approval_and_rejection_are_visible_to_admin(self):
+        app, cols = self._app()
+        request_body = {
+            "type": "profile_change",
+            "payload": {"name": "Updated Farm", "email": "UPDATED@example.com"},
+            "message": "Please update my profile",
+        }
+        created = await self._request(
+            app, "POST", "/requests/change", self.admin_token, request_body
+        )
+        duplicate = await self._request(
+            app, "POST", "/requests/change", self.admin_token, request_body
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(duplicate.status_code, 409)
+        request_id = created.json()["id"]
+        mine = await self._request(app, "GET", "/requests/mine", self.admin_token)
+        self.assertEqual(mine.status_code, 200)
+        self.assertEqual(mine.json()[0]["payload"]["old"]["name"], "Farm")
+        with patch(
+            "app.services.subscription_requests.send_request_status",
+            new=AsyncMock(return_value=True),
+        ):
+            approved = await self._request(
+                app,
+                "POST",
+                f"/superuser/requests/{request_id}/approve",
+                self.superadmin_token,
+            )
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual(cols.admins.documents[0]["name"], "Updated Farm")
+        self.assertEqual(cols.admins.documents[0]["email"], "updated@example.com")
+
+        password_reset = await self._request(
+            app,
+            "POST",
+            "/requests/change",
+            self.admin_token,
+            {"type": "password_reset", "message": "Forgot password"},
+        )
+        self.assertEqual(password_reset.status_code, 201, password_reset.text)
+        rejected = await self._request(
+            app,
+            "POST",
+            f"/superuser/requests/{password_reset.json()['id']}/reject",
+            self.superadmin_token,
+            {"reason": "Contact support"},
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        mine_after = await self._request(app, "GET", "/requests/mine", self.admin_token)
+        self.assertEqual(mine_after.json()[0]["status"], "rejected")
+        self.assertEqual(mine_after.json()[0]["decision_reason"], "Contact support")
+
+    async def test_forgot_password_is_generic_and_password_reset_approval_fallback_is_one_time(self):
+        app, cols = self._app()
+        unknown = await self._request(
+            app,
+            "POST",
+            "/auth/forgot-password",
+            None,
+            {"username_or_email": "unknown@example.test"},
+        )
+        known = await self._request(
+            app,
+            "POST",
+            "/auth/forgot-password",
+            None,
+            {"username_or_email": " FARM@EXAMPLE.COM "},
+        )
+        self.assertEqual(unknown.status_code, 202)
+        self.assertEqual(known.status_code, 202)
+        self.assertEqual(unknown.json(), known.json())
+        reset_request = next(
+            item for item in cols.subscription_requests.documents
+            if item.get("type") == "password_reset"
+        )
+        with patch(
+            "app.services.subscription_requests.hash_password_async",
+            new=AsyncMock(return_value="temporary-hash"),
+        ), patch(
+            "app.services.subscription_requests.new_temporary_password",
+            return_value="Temporary123!",
+        ), patch(
+            "app.services.subscription_requests.send_temporary_password",
+            new=AsyncMock(return_value=False),
+        ):
+            approved = await self._request(
+                app,
+                "POST",
+                f"/superuser/requests/{reset_request['_id']}/approve",
+                self.superadmin_token,
+            )
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertFalse(approved.json()["email_sent"])
+        self.assertEqual(approved.json()["temp_password"], "Temporary123!")
+        self.assertTrue(cols.admins.documents[0]["must_change_password"])
+        self.assertEqual(cols.admins.documents[0]["token_version"], 1)
+        audit = await self._request(app, "GET", "/superuser/audit-log", self.superadmin_token)
+        self.assertNotIn("Temporary123!", str(audit.json()))
 
     async def test_manual_seeded_superadmin_username_login_and_wrong_password(self):
         app, cols = self._app()
@@ -903,6 +1139,9 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             ), patch(
                 "app.services.subscription_requests.new_temporary_password",
                 return_value="Temporary123!",
+            ), patch(
+                "app.services.subscription_requests.send_temporary_password",
+                new=AsyncMock(return_value=False),
             ):
                 response = await self._request(
                     app, "POST", path, self.superadmin_token, body
@@ -911,6 +1150,8 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 201, response.text)
             payload = response.json()
             self.assertEqual(payload["temp_password"], "Temporary123!")
+            self.assertFalse(payload["email_sent"])
+            self.assertTrue(payload["must_change_password"])
             self.assertTrue(payload["admin"]["must_change_password"])
             self.assertEqual(payload["admin"]["email"], "new-farm@example.test")
             admin = next(

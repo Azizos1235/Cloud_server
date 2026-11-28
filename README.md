@@ -15,14 +15,20 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 Required environment placeholders:
 
-- `AMQP_URL`
-- `MONGO_URI`
-- `MONGO_DB`
-- `JWT_SECRET`
-- `SUPERADMIN_USERNAME`
-- `SUPERADMIN_PASSWORD`
-- Optional: `SUPERADMIN_RESET_PASSWORD` (default `false`)
-- Legacy fallback aliases: `SUPERUSER_EMAIL`, `SUPERUSER_PASSWORD`
+- `AMQP_URL=<rabbitmq-url>`
+- `MONGO_URI=<mongodb-connection-string>`
+- `MONGO_DB=<database-name>`
+- `JWT_SECRET=<long-random-signing-secret>`
+- `SUPERADMIN_USERNAME=<username>`
+- `SUPERADMIN_PASSWORD=<temporary-password>`
+- Optional: `SUPERADMIN_RESET_PASSWORD=false`
+- Optional legacy fallbacks: `SUPERUSER_EMAIL=<legacy-username>`,
+  `SUPERUSER_PASSWORD=<legacy-password>`
+- Optional email delivery: `BREVO_API_KEY=<brevo-api-key>` and
+  `BREVO_SENDER=<verified-sender-email>`, or `SMTP_HOST=<smtp-host>`,
+  `SMTP_PORT=587`, `SMTP_USERNAME=<smtp-username>`,
+  `SMTP_PASSWORD=<smtp-password>`, and `BREVO_SENDER=<sender-email>`.
+  `PUBLIC_URL=<public-app-url>` is used to build admin activation links.
 
 On startup, the backend creates the configured superadmin if the normalized
 username is not already present. The account is stored without an email address.
@@ -72,3 +78,31 @@ On startup, legacy `superuser` role records are migrated to `superadmin`.
 
 Superadmin routes require `role=superadmin`. Admin tenant routes require admin
 role and reject superadmin tokens. Deleted account tokens are rejected.
+
+## Superadmin management and admin requests
+
+The superadmin uses the same `superadmin` role for all management routes:
+
+| Method and route | Purpose |
+|---|---|
+| `GET /superuser/admins` | List accounts with status and tenant counts |
+| `GET /superuser/admins/{id}` | View profile, subscription, last login and counts |
+| `PATCH /superuser/admins/{id}` | Change admin name, email or phone |
+| `POST /superuser/admins/{id}/suspend` / `unsuspend` | Block or restore an account |
+| `POST /superuser/admins/{id}/reset-password` | Set a temporary password |
+| `POST /superuser/admins/{id}/renew` | Extend a subscription with `{months}` |
+| `POST /superuser/admins/{id}/revoke-sessions` | Invalidate existing admin tokens |
+| `DELETE /superuser/admins/{id}?confirm=true` | Delete an admin and owned data |
+| `GET /superuser/audit-log?admin_id=&offset=&limit=` | Read paginated management history |
+| `GET /superuser/requests` | List signup, renewal and admin change requests |
+| `POST /superuser/requests/{id}/approve` | Approve a request; signup/password reset returns a one-time password only when email fails |
+| `POST /superuser/requests/{id}/reject` | Reject a request, optionally with `{reason}` |
+| `POST /requests/change` | Admin submits a `profile_change` or `password_reset` request |
+| `GET /requests/mine` | Admin views their own request statuses |
+| `POST /auth/forgot-password` | Public, rate-limited generic password-reset request |
+
+Temporary passwords are stored only as hashes, require a password change, and
+are included in the response only when email delivery fails. Configure either
+Brevo (`BREVO_API_KEY`, `BREVO_SENDER`) or SMTP (`SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `BREVO_SENDER`) to send email. No email or
+password value is required to appear in audit entries.

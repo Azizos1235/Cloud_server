@@ -17,6 +17,7 @@ class Cols:
         self.qr_tokens = db["qr_tokens"]
         self.tasks = db["tasks"]
         self.subscription_requests = db["subscription_requests"]
+        self.audit_log = db["audit_log"]
         self.profiles = db[settings.mongo_profiles_collection]
         self.realtime = db[settings.mongo_realtime_collection]
         self.daily = db[settings.mongo_daily_collection]
@@ -85,6 +86,8 @@ async def ensure_index(cols: Cols):
         (cols.tasks, [("eleveur_id", 1), ("status", 1), ("due_at", 1)], {}),
         (cols.tasks, [("admin_id", 1), ("created_at", -1)], {}),
         (cols.subscription_requests, [("status", 1), ("created_at", -1)], {}),
+        (cols.audit_log, [("created_at", -1)], {}),
+        (cols.audit_log, [("admin_id", 1), ("created_at", -1)], {}),
         (
             cols.subscription_requests,
             [("admin_id", 1)],

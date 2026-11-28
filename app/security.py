@@ -48,12 +48,19 @@ def hash_accept_token(token: str) -> str:
     ).hexdigest()
 
 
-def create_access_token(user_id: str, role: str) -> str:
+def create_access_token(
+    user_id: str,
+    role: str,
+    token_version: int = 0,
+) -> str:
     expiry_hours = (
         settings.eleveur_jwt_expire_hours if role == "eleveur" else settings.jwt_expire_hours
     )
     expires = datetime.now(timezone.utc) + timedelta(hours=expiry_hours)
-    return jwt.encode({"sub": user_id, "role": role, "exp": expires}, settings.jwt_secret, algorithm="HS256")
+    claims = {"sub": user_id, "role": role, "exp": expires}
+    if role == "admin":
+        claims["token_version"] = token_version
+    return jwt.encode(claims, settings.jwt_secret, algorithm="HS256")
 
 
 def decode_access_token(token: str) -> dict:
