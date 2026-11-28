@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from pymongo import ReturnDocument
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.config import settings
 from app.db import ensure_index
 from app.deps import get_actor, rate_limit
 from app.main import http_error
@@ -244,12 +245,10 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def _request(self, app, method, path, token, body=None):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            return await client.request(
-                method,
-                path,
-                headers={"Authorization": f"Bearer {token}"},
-                json=body,
-            )
+            kwargs = {"headers": {"Authorization": f"Bearer {token}"}}
+            if body is not None:
+                kwargs["json"] = body
+            return await client.request(method, path, **kwargs)
 
     async def test_superadmin_endpoints_reject_admin_and_eleveur_tokens(self):
         routes = [
@@ -311,7 +310,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_subscription_endpoints_allow_admin_only(self):
         for method, path, body in (
             ("GET", "/subscription/me", None),
-            ("POST", "/subscription/requests", {"note": "Renew"}),
+            ("POST", "/subscription/requests", {"message": "Renew"}),
         ):
             app, _ = self._app()
             app.state.cols.subscription_requests.documents = []
@@ -532,6 +531,113 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             initial_expiry + timedelta(days=30),
         )
 
+    async def test_request_lists_share_the_unified_model(self):
+        app, _ = self._app()
+        legacy = await self._request(
+            app, "GET", "/subscription/requests", self.superadmin_token
+        )
+        superuser = await self._request(
+            app, "GET", "/superuser/requests", self.superadmin_token
+        )
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(superuser.status_code, 200)
+        self.assertEqual(legacy.json(), superuser.json())
+        self.assertEqual(
+            set(legacy.json()[0]),
+            {
+                "id", "type", "name", "email", "phone", "message",
+                "status", "created_at", "admin_id",
+            },
+        )
+        self.assertEqual(legacy.json()[0]["type"], "renewal")
+        self.assertNotIn("admin_name", legacy.json()[0])
+        self.assertNotIn("admin_email", legacy.json()[0])
+        self.assertNotIn("note", legacy.json()[0])
+
+    async def test_signup_approval_shared_by_both_routes_returns_temp_password(self):
+        routes = (
+            ("/subscription/requests", None, 1),
+            ("/superuser/requests", {"months": 2}, 2),
+        )
+        for prefix, body, months in routes:
+            app, cols = self._app()
+            signup_id = ObjectId()
+            cols.subscription_requests.documents.append({
+                "_id": signup_id,
+                "type": "signup",
+                "name": "New Farm",
+                "email": "new-farm@example.test",
+                "phone": "+33123456789",
+                "message": "Please activate my account",
+                "status": "pending",
+                "created_at": self.now,
+            })
+            before = datetime.now(timezone.utc)
+            path = f"{prefix}/{signup_id}/approve"
+            with patch(
+                "app.services.subscription_requests.hash_password_async",
+                new=AsyncMock(return_value="password-hash"),
+            ), patch(
+                "app.services.subscription_requests.new_temporary_password",
+                return_value="Temporary123!",
+            ):
+                response = await self._request(
+                    app, "POST", path, self.superadmin_token, body
+                )
+
+            self.assertEqual(response.status_code, 201, response.text)
+            payload = response.json()
+            self.assertEqual(payload["temp_password"], "Temporary123!")
+            self.assertTrue(payload["admin"]["must_change_password"])
+            self.assertEqual(payload["admin"]["email"], "new-farm@example.test")
+            admin = next(
+                item for item in cols.admins.documents
+                if item["email"] == "new-farm@example.test"
+            )
+            self.assertTrue(admin["must_change_password"])
+            self.assertEqual(admin["password_hash"], "password-hash")
+            self.assertGreaterEqual(
+                admin["subscription_expires_at"] - before,
+                timedelta(days=30 * months - 1),
+            )
+            self.assertLessEqual(
+                admin["subscription_expires_at"] - before,
+                timedelta(days=30 * months + 1),
+            )
+
+    async def test_reject_handles_signup_and_renewal_requests(self):
+        for prefix, request_type, extra in (
+            ("/subscription/requests", "signup", {}),
+            (
+                "/superuser/requests",
+                "renewal",
+                {"admin_id": self.admin_id},
+            ),
+        ):
+            app, cols = self._app()
+            request_id = ObjectId()
+            cols.subscription_requests.documents.append({
+                "_id": request_id,
+                "type": request_type,
+                "name": "Request",
+                "email": "request@example.test",
+                "status": "pending",
+                "created_at": self.now,
+                **extra,
+            })
+            response = await self._request(
+                app,
+                "POST",
+                f"{prefix}/{request_id}/reject",
+                self.superadmin_token,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            stored = next(
+                item for item in cols.subscription_requests.documents
+                if item["_id"] == request_id
+            )
+            self.assertEqual(stored["status"], "rejected")
+
     async def test_password_change_gate_exempts_only_me_and_change_password(self):
         app, cols = self._app()
         cols.admins.documents[0]["must_change_password"] = True
@@ -587,7 +693,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             "POST",
             "/subscription/requests",
             self.admin_token,
-            {"note": "Another renewal"},
+            {"message": "Another renewal"},
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "request_pending")

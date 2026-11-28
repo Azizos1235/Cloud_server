@@ -5,7 +5,7 @@ from typing import Literal
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -16,6 +16,12 @@ from app.deps import get_actor_allow_expired, get_superadmin
 from app.errors import api_error
 from app.security import hash_accept_token, hash_password_async
 from app.services.email import send_admin_credentials
+from app.services.subscription_requests import (
+    MonthsIn,
+    approve_request as approve_subscription_request_shared,
+    reject_request as reject_subscription_request_shared,
+    request_out,
+)
 from app.utils import as_utc, is_subscription_expired, sid
 
 router = APIRouter()
@@ -47,7 +53,7 @@ class AdminResendIn(BaseModel):
 class SubscriptionRequestIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    note: str | None = None
+    message: str | None = None
 
 
 def _admin_out(admin: dict) -> dict:
@@ -69,16 +75,7 @@ def _id_or_404(value: str, kind: str) -> ObjectId:
 
 
 def _request_out(item: dict) -> dict:
-    return {
-        "id": sid(item["_id"]),
-        "admin_id": sid(item.get("admin_id")),
-        "admin_name": item.get("admin_name"),
-        "admin_email": item.get("admin_email"),
-        "note": item.get("note"),
-        "status": item.get("status"),
-        "created_at": item.get("created_at"),
-        "resolved_at": item.get("resolved_at"),
-    }
+    return request_out(item)
 
 
 @router.post("/admins", status_code=201)
@@ -198,34 +195,15 @@ async def list_subscription_requests(
 async def approve_subscription_request(
     request_id: str,
     request: Request,
+    response: Response,
+    body: MonthsIn = MonthsIn(),
     _: dict = Depends(get_superadmin),
 ):
-    cols = request.app.state.cols
     oid = _id_or_404(request_id, "request")
-    now = datetime.now(timezone.utc)
-    item = await cols.subscription_requests.find_one_and_update(
-        {"_id": oid, "status": "pending"},
-        {"$set": {"status": "approved", "resolved_at": now}},
-        return_document=ReturnDocument.BEFORE,
+    result, response.status_code = await approve_subscription_request_shared(
+        request.app.state.cols, oid, body.months
     )
-    if item is None:
-        raise api_error(409, "request_not_pending", "Cette demande a déjà été traitée.")
-
-    admin = await cols.admins.find_one({"_id": item["admin_id"]})
-    if admin is None:
-        await cols.subscription_requests.update_one(
-            {"_id": oid, "status": "approved", "resolved_at": now},
-            {"$set": {"status": "pending", "resolved_at": None}},
-        )
-        raise api_error(404, "admin_not_found", "Le compte administrateur est introuvable.")
-    current_expiry = as_utc(admin.get("subscription_expires_at"))
-    start = current_expiry if current_expiry and current_expiry > now else now
-    expires_at = start + timedelta(days=30)
-    await cols.admins.update_one(
-        {"_id": admin["_id"]},
-        {"$set": {"subscription_expires_at": expires_at}},
-    )
-    return {"status": "approved", "subscription_expires_at": expires_at}
+    return result
 
 
 @router.post("/subscription/requests/{request_id}/reject")
@@ -235,13 +213,7 @@ async def reject_subscription_request(
     _: dict = Depends(get_superadmin),
 ):
     oid = _id_or_404(request_id, "request")
-    now = datetime.now(timezone.utc)
-    result = await request.app.state.cols.subscription_requests.update_one(
-        {"_id": oid, "status": "pending"},
-        {"$set": {"status": "rejected", "resolved_at": now}},
-    )
-    if result.matched_count == 0:
-        raise api_error(409, "request_not_pending", "Cette demande a déjà été traitée.")
+    await reject_subscription_request_shared(request.app.state.cols, oid)
     return {"status": "rejected"}
 
 
@@ -325,18 +297,20 @@ async def create_subscription_request(
     admin = await cols.admins.find_one({"_id": actor["id"]})
     if admin is None:
         raise HTTPException(401, "Invalid token")
-    query = {"admin_id": actor["id"], "status": "pending", "admin_name": {"$exists": True}}
+    query = {"admin_id": actor["id"], "status": "pending"}
     if await cols.subscription_requests.find_one(query, {"_id": 1}):
         raise api_error(400, "request_pending", "Une demande de renouvellement est déjà en attente.")
     now = datetime.now(timezone.utc)
     document = {
+        "type": "renewal",
+        "name": admin.get("name"),
+        "email": admin["email"],
+        "phone": admin.get("phone"),
+        "message": body.message,
         "admin_id": actor["id"],
-        "admin_name": admin.get("name"),
-        "admin_email": admin["email"],
-        "note": body.note,
         "status": "pending",
         "created_at": now,
-        "resolved_at": None,
+        "decided_at": None,
     }
     try:
         result = await cols.subscription_requests.insert_one(document)

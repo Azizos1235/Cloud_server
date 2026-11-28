@@ -1,32 +1,25 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
-from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pydantic import BaseModel
 
 from app.config import settings
 from app.deps import get_superadmin
 from app.security import hash_password_async, new_temporary_password
+from app.services.subscription_requests import (
+    MonthsIn,
+    approve_request as approve_subscription_request_shared,
+    reject_request as reject_subscription_request_shared,
+    request_out,
+)
 from app.utils import extended_subscription, is_subscription_expired, sid, to_oid
 
 router = APIRouter(prefix="/superuser")
 
 
-class MonthsIn(BaseModel):
-    months: int = Field(default=1, ge=1, le=12)
-
-
 class RejectIn(BaseModel):
     reason: Optional[str] = None
-
-
-async def _release_request_claim(cols, request_id, decided_at):
-    await cols.subscription_requests.update_one(
-        {"_id": request_id, "status": "approved", "decided_at": decided_at},
-        {"$set": {"status": "pending", "decided_at": None}, "$unset": {"decision_reason": ""}},
-    )
 
 
 @router.get("/requests")
@@ -39,24 +32,12 @@ async def list_requests(
     flt = {}
     if status_filter:
         flt["status"] = status_filter
-    if type_filter:
-        flt["type"] = type_filter
     cur = request.app.state.cols.subscription_requests.find(flt).sort("created_at", -1)
     result = []
     async for item in cur:
-        out = {
-            "id": sid(item["_id"]),
-            "type": item["type"],
-            "name": item.get("name"),
-            "email": item.get("email"),
-            "phone": item.get("phone"),
-            "message": item.get("message"),
-            "status": item["status"],
-            "created_at": item["created_at"],
-        }
-        if item.get("admin_id") is not None:
-            out["admin_id"] = sid(item["admin_id"])
-        result.append(out)
+        out = request_out(item)
+        if type_filter is None or out["type"] == type_filter:
+            result.append(out)
     return result
 
 
@@ -68,75 +49,11 @@ async def approve_request(
     body: MonthsIn = MonthsIn(),
     _: dict = Depends(get_superadmin),
 ):
-    cols = request.app.state.cols
     oid = to_oid(request_id)
-    now = datetime.now(timezone.utc)
-    signup = await cols.subscription_requests.find_one_and_update(
-        {"_id": oid, "status": "pending"},
-        {"$set": {"status": "approved", "decided_at": now}},
-        return_document=ReturnDocument.BEFORE,
+    result, response.status_code = await approve_subscription_request_shared(
+        request.app.state.cols, oid, body.months
     )
-    if signup is None:
-        raise HTTPException(409, "Request is no longer pending")
-
-    if signup["type"] == "signup":
-        temporary_password = new_temporary_password()
-        admin = {
-            "name": signup["name"],
-            "email": signup["email"],
-            "phone": signup.get("phone"),
-            "password_hash": await hash_password_async(temporary_password),
-            "must_change_password": True,
-            "subscription_expires_at": now + timedelta(
-                days=body.months * settings.subscription_days_per_month
-            ),
-            "created_at": now,
-            "status": "active",
-        }
-        try:
-            inserted = await cols.admins.insert_one(admin)
-        except DuplicateKeyError:
-            await _release_request_claim(cols, oid, now)
-            raise HTTPException(409, "An admin with this email already exists")
-        except Exception:
-            await _release_request_claim(cols, oid, now)
-            raise
-        response.status_code = 201
-        return {
-            "admin": {
-                "id": sid(inserted.inserted_id),
-                "name": admin["name"],
-                "email": admin["email"],
-                "subscription_expires_at": admin["subscription_expires_at"],
-            },
-            "temp_password": temporary_password,
-        }
-
-    if signup["type"] == "renewal":
-        admin = await cols.admins.find_one({"_id": signup.get("admin_id")})
-        if admin is None:
-            await _release_request_claim(cols, oid, now)
-            raise HTTPException(409, "The requesting admin no longer exists")
-        expires_at = extended_subscription(
-            admin.get("subscription_expires_at"), body.months,
-            settings.subscription_days_per_month, now,
-        )
-        result = await cols.admins.update_one(
-            {"_id": admin["_id"]},
-            {"$set": {"subscription_expires_at": expires_at, "status": "active"}},
-        )
-        if result.matched_count == 0:
-            await _release_request_claim(cols, oid, now)
-            raise HTTPException(409, "The requesting admin no longer exists")
-        return {"admin": {
-            "id": sid(admin["_id"]),
-            "name": admin.get("name"),
-            "email": admin["email"],
-            "subscription_expires_at": expires_at,
-        }}
-
-    await _release_request_claim(cols, oid, now)
-    raise HTTPException(409, "Unsupported request type")
+    return result
 
 
 @router.post("/requests/{request_id}/reject")
@@ -146,14 +63,11 @@ async def reject_request(
     body: Optional[RejectIn] = None,
     _: dict = Depends(get_superadmin),
 ):
-    fields = {"status": "rejected", "decided_at": datetime.now(timezone.utc)}
-    if body and body.reason:
-        fields["decision_reason"] = body.reason
-    result = await request.app.state.cols.subscription_requests.update_one(
-        {"_id": to_oid(request_id), "status": "pending"}, {"$set": fields}
+    await reject_subscription_request_shared(
+        request.app.state.cols,
+        to_oid(request_id),
+        body.reason if body else None,
     )
-    if result.matched_count == 0:
-        raise HTTPException(409, "Request is no longer pending")
     return {"ok": True}
 
 
