@@ -786,6 +786,70 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cols.realtime.documents[0]["cow_id"], "COW-02")
         self.assertEqual(cols.dispatch.documents[0]["cow_id"], "COW-02")
 
+    async def test_admin_statuses_include_expired_and_unknown_values_fall_back(self):
+        app, cols = self._app()
+        future = self.now + timedelta(days=10)
+        past = self.now - timedelta(days=1)
+        records = (
+            ("pending", "pending", future),
+            ("active", "active", future),
+            ("suspended", "suspended", future),
+            ("expired", "active", past),
+            ("unknown", "unexpected", future),
+        )
+        for index, (email, status, expiry) in enumerate(records, start=10):
+            cols.admins.documents.append({
+                "_id": ObjectId(f"65a0000000000000000000{index:02d}"),
+                "name": email,
+                "email": f"{email}@example.test",
+                "status": status,
+                "subscription_expires_at": expiry,
+            })
+
+        response = await self._request(app, "GET", "/admins", self.superadmin_token)
+        expired_only = await self._request(
+            app, "GET", "/admins?status=expired", self.superadmin_token
+        )
+        self.assertEqual(response.status_code, 200)
+        statuses = {
+            item["name"]: item["status"]
+            for item in response.json()
+            if item["name"] in {name for name, _, _ in records}
+        }
+        self.assertEqual(
+            statuses,
+            {
+                "pending": "pending",
+                "active": "active",
+                "suspended": "suspended",
+                "expired": "expired",
+                "unknown": "active",
+            },
+        )
+        self.assertEqual(
+            {item["status"] for item in expired_only.json()},
+            {"expired"},
+        )
+
+    async def test_subscription_me_has_status_expiry_and_days_left(self):
+        app, cols = self._app()
+        active = await self._request(
+            app, "GET", "/subscription/me", self.admin_token
+        )
+        self.assertEqual(active.status_code, 200)
+        self.assertEqual(active.json()["status"], "active")
+        self.assertIn("expires_at", active.json())
+        self.assertIsInstance(active.json()["days_left"], int)
+
+        cols.admins.documents[0]["subscription_expires_at"] = (
+            self.now - timedelta(days=1)
+        )
+        expired = await self._request(
+            app, "GET", "/subscription/me", self.admin_token
+        )
+        self.assertEqual(expired.json()["status"], "expired")
+        self.assertEqual(expired.json()["days_left"], 0)
+
     async def test_password_change_gate_exempts_only_me_and_change_password(self):
         app, cols = self._app()
         cols.admins.documents[0]["must_change_password"] = True

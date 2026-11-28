@@ -4,6 +4,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
+from app.admin_status import resolve_admin_status
 from app.config import settings
 from app.deps import get_superadmin
 from app.security import hash_password_async, new_temporary_password
@@ -13,7 +14,7 @@ from app.services.subscription_requests import (
     reject_request as reject_subscription_request_shared,
     request_out,
 )
-from app.utils import extended_subscription, is_subscription_expired, sid, to_oid
+from app.utils import extended_subscription, sid, to_oid
 
 router = APIRouter(prefix="/superuser")
 
@@ -88,7 +89,9 @@ async def list_admins(request: Request, _: dict = Depends(get_superadmin)):
             "phone": admin.get("phone"),
             "created_at": admin.get("created_at"),
             "subscription_expires_at": expires_at,
-            "status": "expired" if is_subscription_expired(expires_at, now) else "active",
+            "status": resolve_admin_status(
+                admin.get("status"), expires_at, now
+            ).value,
             "eleveurs_count": eleveurs_count,
             "cows_count": cows_count,
         })

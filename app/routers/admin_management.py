@@ -11,6 +11,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.admin_status import AdminStatus, resolve_admin_status
 from app.config import settings
 from app.deps import get_actor_allow_expired, get_superadmin
 from app.errors import api_error
@@ -63,7 +64,10 @@ def _admin_out(admin: dict) -> dict:
         if key not in {"_id", "password_hash", "accept_token_hash"}
     }
     result["id"] = sid(admin["_id"])
-    result.setdefault("status", "active")
+    result["status"] = resolve_admin_status(
+        result.get("status"),
+        result.get("subscription_expires_at"),
+    ).value
     return result
 
 
@@ -117,17 +121,14 @@ async def create_admin(
 @router.get("/admins")
 async def list_admins(
     request: Request,
-    status_filter: Literal["pending", "active", "suspended"] | None = Query(
-        default=None, alias="status"
-    ),
+    status_filter: AdminStatus | None = Query(default=None, alias="status"),
     _: dict = Depends(get_superadmin),
 ):
-    if status_filter == "active":
-        query = {"$or": [{"status": "active"}, {"status": {"$exists": False}}]}
-    else:
-        query = {"status": status_filter} if status_filter else {}
-    cursor = request.app.state.cols.admins.find(query).sort("created_at", -1)
-    return [_admin_out(admin) async for admin in cursor]
+    cursor = request.app.state.cols.admins.find({}).sort("created_at", -1)
+    admins = [_admin_out(admin) async for admin in cursor]
+    if status_filter is not None:
+        admins = [admin for admin in admins if admin["status"] == status_filter.value]
+    return admins
 
 
 @router.post("/admins/{admin_id}/resend")
@@ -266,19 +267,12 @@ async def subscription_me(
     if expiry is not None and active:
         days_left = max(0, math.ceil((as_utc(expiry) - now).total_seconds() / 86400))
     pending = await cols.subscription_requests.find_one(
-        {"admin_id": actor["id"], "status": "pending", "admin_name": {"$exists": True}},
-        {"_id": 1, "created_at": 1, "note": 1},
+        {"admin_id": actor["id"], "status": "pending"},
     )
-    pending_request = None
-    if pending is not None:
-        pending_request = {
-            "id": sid(pending["_id"]),
-            "created_at": pending.get("created_at"),
-            "note": pending.get("note"),
-            "status": "pending",
-        }
+    pending_request = request_out(pending) if pending is not None else None
     return {
         "active": active,
+        "status": "active" if active else "expired",
         "expires_at": expiry,
         "days_left": days_left,
         "pending_request": pending_request,
