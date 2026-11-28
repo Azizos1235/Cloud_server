@@ -850,6 +850,49 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expired.json()["status"], "expired")
         self.assertEqual(expired.json()["days_left"], 0)
 
+    async def test_superadmin_stats_return_tenant_specific_cow_and_eleveur_counts(self):
+        app, cols = self._app()
+        other_admin_id = ObjectId("65a000000000000000000011")
+        cols.admins.documents.append({
+            "_id": other_admin_id,
+            "name": "Other",
+            "email": "other-stats@example.test",
+            "status": "active",
+            "subscription_expires_at": self.now + timedelta(days=10),
+        })
+        cols.eleveurs.documents.append({
+            "_id": ObjectId("65a000000000000000000012"),
+            "admin_id": self.admin_id,
+            "name": "Second farmer",
+        })
+        cols.eleveurs.documents.append({
+            "_id": ObjectId("65a000000000000000000013"),
+            "admin_id": other_admin_id,
+            "name": "Other farmer",
+        })
+        cols.profiles.documents.extend([
+            {
+                "_id": ObjectId("65a000000000000000000014"),
+                "admin_id": self.admin_id,
+                "cow_id": "COW-01",
+            },
+            {
+                "_id": ObjectId("65a000000000000000000015"),
+                "admin_id": other_admin_id,
+                "cow_id": "COW-02",
+            },
+        ])
+
+        response = await self._request(
+            app, "GET", "/superuser/admins", self.superadmin_token
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        admins = {item["id"]: item for item in response.json()}
+        self.assertEqual(admins[str(self.admin_id)]["eleveurs_count"], 2)
+        self.assertEqual(admins[str(self.admin_id)]["cows_count"], 1)
+        self.assertEqual(admins[str(other_admin_id)]["eleveurs_count"], 1)
+        self.assertEqual(admins[str(other_admin_id)]["cows_count"], 1)
+
     async def test_password_change_gate_exempts_only_me_and_change_password(self):
         app, cols = self._app()
         cols.admins.documents[0]["must_change_password"] = True
