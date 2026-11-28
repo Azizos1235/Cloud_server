@@ -65,23 +65,79 @@ def new_temporary_password(length: int = 16) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-async def ensure_bootstrap_superuser(cols) -> None:
+async def migrate_legacy_superusers(cols) -> None:
+    async for legacy in cols.legacy_superusers.find({}):
+        email = legacy.get("email")
+        username = legacy.get("username") or email
+        if not isinstance(email, str) or not email.strip():
+            raise RuntimeError(
+                "A legacy superuser is missing an email and cannot be migrated."
+            )
+        if not isinstance(username, str) or not username.strip():
+            raise RuntimeError(
+                "A legacy superuser is missing a username and cannot be migrated."
+            )
+
+        email = email.strip().lower()
+        username = username.strip().lower()
+        canonical = await cols.superadmins.find_one({"_id": legacy["_id"]})
+        if canonical is None:
+            duplicate = await cols.superadmins.find_one({"email": email})
+            if duplicate is not None:
+                raise RuntimeError(
+                    "A legacy superuser email conflicts with an existing superadmin."
+                )
+            migrated = {
+                **legacy,
+                "email": email,
+                "username": username,
+                "role": "superadmin",
+                "name": legacy.get("name") or email.split("@", 1)[0],
+                "must_change_password": legacy.get("must_change_password", False),
+            }
+            await cols.superadmins.insert_one(migrated)
+        else:
+            await cols.superadmins.update_one(
+                {"_id": legacy["_id"]},
+                {
+                    "$set": {
+                        "email": canonical.get("email") or email,
+                        "username": canonical.get("username") or username,
+                        "role": "superadmin",
+                    }
+                },
+            )
+
+        await cols.legacy_superusers.update_one(
+            {"_id": legacy["_id"]}, {"$set": {"role": "superadmin"}}
+        )
+
+
+async def ensure_bootstrap_superadmin(cols) -> None:
     if not settings.superuser_email.strip() or not settings.superuser_password:
         return
-    if await cols.superusers.find_one({}, {"_id": 1}):
+    email = settings.superuser_email.strip().lower()
+    existing = await cols.superadmins.find_one(
+        {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
+    )
+    if existing:
         return
 
-    email = settings.superuser_email.strip().lower()
     document = {
         "name": email.split("@", 1)[0],
         "email": email,
+        "username": email,
+        "role": "superadmin",
+        "must_change_password": False,
         "password_hash": await hash_password_async(settings.superuser_password),
         "created_at": datetime.now(timezone.utc),
     }
     try:
-        await cols.superusers.insert_one(document)
+        await cols.superadmins.insert_one(document)
     except DuplicateKeyError:
-        if not await cols.superusers.find_one({}):
+        if not await cols.superadmins.find_one(
+            {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
+        ):
             raise
 
 

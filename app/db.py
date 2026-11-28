@@ -12,7 +12,7 @@ class Cols:
         self.admins = db["admins"]
         self.eleveurs = db["eleveurs"]
         self.superadmins = db["superadmin"]
-        self.superusers = db["superusers"]
+        self.legacy_superusers = db["superusers"]
         self.invites = db["invites"]
         self.qr_tokens = db["qr_tokens"]
         self.tasks = db["tasks"]
@@ -65,7 +65,6 @@ async def ensure_index(cols: Cols):
             [("username", 1)],
             {"unique": True, "name": "superadmin_username_unique"},
         ),
-        (cols.superusers, [("email", 1)], {"unique": True}),
         (cols.invites, [("code_hash", 1)], {"unique": True}),
         (cols.invites, [("admin_id", 1)], {}),
         (cols.qr_tokens, [("token_hash", 1)], {"unique": True}),

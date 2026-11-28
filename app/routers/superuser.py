@@ -7,7 +7,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.config import settings
-from app.deps import get_superuser
+from app.deps import get_superadmin
 from app.security import hash_password_async, new_temporary_password
 from app.utils import extended_subscription, is_subscription_expired, sid, to_oid
 
@@ -34,7 +34,7 @@ async def list_requests(
     request: Request,
     status_filter: Optional[Literal["pending", "approved", "rejected"]] = Query(default=None, alias="status"),
     type_filter: Optional[Literal["signup", "renewal"]] = Query(default=None, alias="type"),
-    _: dict = Depends(get_superuser),
+    _: dict = Depends(get_superadmin),
 ):
     flt = {}
     if status_filter:
@@ -66,7 +66,7 @@ async def approve_request(
     request: Request,
     response: Response,
     body: MonthsIn = MonthsIn(),
-    _: dict = Depends(get_superuser),
+    _: dict = Depends(get_superadmin),
 ):
     cols = request.app.state.cols
     oid = to_oid(request_id)
@@ -144,7 +144,7 @@ async def reject_request(
     request_id: str,
     request: Request,
     body: Optional[RejectIn] = None,
-    _: dict = Depends(get_superuser),
+    _: dict = Depends(get_superadmin),
 ):
     fields = {"status": "rejected", "decided_at": datetime.now(timezone.utc)}
     if body and body.reason:
@@ -158,7 +158,7 @@ async def reject_request(
 
 
 @router.get("/admins")
-async def list_admins(request: Request, _: dict = Depends(get_superuser)):
+async def list_admins(request: Request, _: dict = Depends(get_superadmin)):
     cols = request.app.state.cols
     cur = cols.admins.find({}).sort("created_at", -1)
     result = []
@@ -183,7 +183,7 @@ async def list_admins(request: Request, _: dict = Depends(get_superuser)):
 
 @router.post("/admins/{admin_id}/renew")
 async def renew_admin(
-    admin_id: str, request: Request, body: MonthsIn = MonthsIn(), _: dict = Depends(get_superuser)
+    admin_id: str, request: Request, body: MonthsIn = MonthsIn(), _: dict = Depends(get_superadmin)
 ):
     cols = request.app.state.cols
     oid = to_oid(admin_id)
@@ -204,7 +204,7 @@ async def renew_admin(
 
 @router.post("/admins/{admin_id}/reset-password")
 async def reset_admin_password(
-    admin_id: str, request: Request, _: dict = Depends(get_superuser)
+    admin_id: str, request: Request, _: dict = Depends(get_superadmin)
 ):
     cols = request.app.state.cols
     oid = to_oid(admin_id)
@@ -226,7 +226,7 @@ async def delete_admin(
     admin_id: str,
     request: Request,
     confirm: bool = Query(default=False),
-    _: dict = Depends(get_superuser),
+    _: dict = Depends(get_superadmin),
 ):
     if not confirm:
         raise HTTPException(400, "Set confirm=true to delete this admin")

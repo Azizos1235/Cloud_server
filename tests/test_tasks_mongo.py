@@ -13,7 +13,7 @@ from pymongo import AsyncMongoClient
 os.environ.setdefault("JWT_SECRET", secrets.token_urlsafe(32))
 
 from app.db import Cols, ensure_index
-from app.deps import get_actor, get_superuser
+from app.deps import get_actor, get_superadmin
 from app.routers import eleveurs, superuser, tasks
 
 
@@ -89,7 +89,7 @@ class RealMongoTaskTests(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         app.state.cols = self.cols
         app.dependency_overrides[get_actor] = lambda: actor
-        app.dependency_overrides[get_superuser] = lambda: actor
+        app.dependency_overrides[get_superadmin] = lambda: actor
         app.include_router(tasks.router)
         app.include_router(eleveurs.router)
         app.include_router(superuser.router)
@@ -401,7 +401,7 @@ class RealMongoTaskTests(unittest.IsolatedAsyncioTestCase):
             admin_id=self.other_admin_id,
             eleveur_id=self.other_eleveur_id,
         )
-        superuser_app = self._app("superuser", ObjectId())
+        superuser_app = self._app("superadmin", ObjectId())
         deleted_admin = await self._request(
             superuser_app,
             "DELETE",

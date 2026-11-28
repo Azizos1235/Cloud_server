@@ -28,7 +28,11 @@ from app.routers import (
     tasks,
     ws,
 )
-from app.security import ensure_bootstrap_superuser, ensure_default_admin
+from app.security import (
+    ensure_bootstrap_superadmin,
+    ensure_default_admin,
+    migrate_legacy_superusers,
+)
 
 
 @asynccontextmanager
@@ -37,7 +41,8 @@ async def lifespan(app: FastAPI):
     cols = Cols(client[settings.mongo_db])
     app.state.cols = cols
     await ensure_index(cols)
-    await ensure_bootstrap_superuser(cols)
+    await migrate_legacy_superusers(cols)
+    await ensure_bootstrap_superadmin(cols)
     default_admin_id = await ensure_default_admin(cols)
     if default_admin_id is not None:
         await adopt_orphans(cols, default_admin_id)

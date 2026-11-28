@@ -118,26 +118,6 @@ async def get_actor_for_password_change(request: Request):
     return {"id": user_id, "role": "superadmin"}
 
 
-async def get_superuser(request: Request):
-    try:
-        claims = decode_access_token(_bearer_token(request))
-    except InvalidTokenError:
-        raise HTTPException(401, "Invalid or expired token")
-    role = claims.get("role")
-    if role != "superuser":
-        raise HTTPException(403, "Superuser access required")
-    subject = claims.get("sub")
-    if not isinstance(subject, str):
-        raise HTTPException(401, "Invalid token")
-    try:
-        user_id = ObjectId(subject)
-    except (InvalidId, TypeError):
-        raise HTTPException(401, "Invalid token")
-    if not await request.app.state.cols.superusers.find_one({"_id": user_id}, {"_id": 1}):
-        raise HTTPException(401, "Invalid token")
-    return {"id": user_id, "role": "superuser"}
-
-
 async def get_superadmin(request: Request):
     try:
         claims = decode_access_token(_bearer_token(request))

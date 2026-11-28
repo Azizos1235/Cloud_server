@@ -20,7 +20,13 @@ from app.main import http_error
 from app.routers.admin_management import router as admin_router
 from app.routers.auth import router as auth_router
 from app.routers.invites import router as invites_router
-from app.security import create_access_token, hash_accept_token, verify_password
+from app.routers.superuser import router as superuser_router
+from app.security import (
+    create_access_token,
+    hash_accept_token,
+    migrate_legacy_superusers,
+    verify_password,
+)
 
 
 class FakeCursor:
@@ -68,7 +74,7 @@ class FakeCollection:
 
     async def insert_one(self, document):
         inserted = dict(document)
-        inserted["_id"] = ObjectId()
+        inserted.setdefault("_id", ObjectId())
         self.documents.append(inserted)
         return SimpleNamespace(inserted_id=inserted["_id"])
 
@@ -87,6 +93,9 @@ class FakeCollection:
             return SimpleNamespace(deleted_count=0)
         self.documents.remove(document)
         return SimpleNamespace(deleted_count=1)
+
+    async def count_documents(self, query):
+        return sum(1 for document in self.documents if self._matches(document, query))
 
     async def find_one_and_update(self, query, update, return_document=None):
         document = await self.find_one(query)
@@ -126,6 +135,8 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.superadmin = {
             "_id": self.superadmin_id,
             "username": "root-user",
+            "email": "root@example.test",
+            "name": "Root",
             "password_hash": "unused",
             "must_change_password": False,
             "created_at": self.now,
@@ -156,6 +167,10 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             eleveurs=FakeCollection([self.eleveur]),
             subscription_requests=FakeCollection([{
                 "_id": self.request_id,
+                "type": "renewal",
+                "name": self.admin["name"],
+                "email": self.admin["email"],
+                "message": "Renewal",
                 "admin_id": self.admin_id,
                 "admin_name": self.admin["name"],
                 "admin_email": self.admin["email"],
@@ -164,6 +179,8 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": self.now,
                 "resolved_at": None,
             }]),
+            legacy_superusers=FakeCollection(),
+            profiles=FakeCollection(),
             invites=FakeCollection(),
         )
         app = FastAPI()
@@ -173,6 +190,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(admin_router)
         app.include_router(auth_router)
         app.include_router(invites_router)
+        app.include_router(superuser_router)
         return app, cols
 
     async def test_startup_indexing_leaves_legacy_superadmin_document_and_index_untouched(self):
@@ -251,6 +269,28 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                     response = await self._request(app, method, path, token, body)
                     self.assertEqual(response.status_code, 403, (method, path, response.text))
 
+    async def test_superuser_routes_reject_admin_and_eleveur_tokens(self):
+        routes = [
+            ("GET", "/superuser/requests", None),
+            ("POST", f"/superuser/requests/{self.request_id}/approve", {"months": 1}),
+            ("POST", f"/superuser/requests/{self.request_id}/reject", None),
+            ("GET", "/superuser/admins", None),
+            ("POST", f"/superuser/admins/{self.admin_id}/renew", {"months": 1}),
+            ("POST", f"/superuser/admins/{self.admin_id}/reset-password", None),
+            ("DELETE", f"/superuser/admins/{self.admin_id}?confirm=true", None),
+        ]
+        for method, path, body in routes:
+            for token in (self.admin_token, self.eleveur_token):
+                app, _ = self._app()
+                response = await self._request(app, method, path, token, body)
+                self.assertEqual(response.status_code, 403, (method, path, response.text))
+
+    async def test_superadmin_token_reaches_superuser_routes(self):
+        app, _ = self._app()
+        for path in ("/superuser/admins", "/superuser/requests"):
+            response = await self._request(app, "GET", path, self.superadmin_token)
+            self.assertEqual(response.status_code, 200, (path, response.text))
+
     async def test_superadmin_token_can_reach_all_superadmin_endpoints(self):
         routes = [
             ("POST", "/admins", {"name": "New", "email": "new@example.com", "password": "password123"}),
@@ -308,31 +348,47 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("accept_token_hash", pending)
         self.assertEqual(pending["subscription_expires_at"], pending["accepted_at"] + timedelta(days=30))
 
-    async def test_login_separates_superadmin_username_from_admin_email(self):
+    async def test_admin_login_accepts_admin_and_superadmin_email(self):
         app, cols = self._app()
-        cols.admins.documents[0]["email"] = "same@example.com"
         cols.admins.documents[0]["password_hash"] = "admin-hash"
         cols.superadmins.documents[0]["password_hash"] = "superadmin-hash"
+        cols.superadmins.documents[0]["must_change_password"] = True
         with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=True)):
             root = await self._request(
                 app, "POST", "/auth/login", self.admin_token,
                 {"username": " ROOT-USER ", "password": "pass"},
             )
             admin = await self._request(
-                app, "POST", "/auth/login", self.admin_token,
-                {"email": "same@example.com", "password": "pass"},
+                app, "POST", "/auth/admin/login", self.admin_token,
+                {"email": "farm@example.com", "password": "pass"},
+            )
+            superadmin = await self._request(
+                app, "POST", "/auth/admin/login", self.admin_token,
+                {"email": "root@example.test", "password": "pass"},
+            )
+            legacy_alias = await self._request(
+                app, "POST", "/auth/superuser/login", self.admin_token,
+                {"email": "root@example.test", "password": "pass"},
             )
             pending = await self._request(
-                app, "POST", "/auth/login", self.admin_token,
+                app, "POST", "/auth/admin/login", self.admin_token,
                 {"email": "pending@example.com", "password": "pass"},
             )
 
         self.assertEqual(root.status_code, 200)
         self.assertEqual(root.json()["user"]["role"], "superadmin")
         self.assertEqual(root.json()["user"]["username"], "root-user")
-        self.assertNotIn("email", root.json()["user"])
+        self.assertEqual(root.json()["user"]["must_change_password"], True)
         self.assertEqual(admin.status_code, 200)
         self.assertEqual(admin.json()["user"]["role"], "admin")
+        self.assertIn("must_change_password", admin.json()["user"])
+        self.assertEqual(superadmin.status_code, 200)
+        self.assertEqual(superadmin.json()["user"]["role"], "superadmin")
+        self.assertEqual(superadmin.json()["user"]["must_change_password"], True)
+        self.assertEqual(legacy_alias.status_code, 200)
+        self.assertEqual(legacy_alias.json()["user"]["role"], "superadmin")
+        self.assertEqual(len(superadmin.json()["token"].split(".")), 3)
+        self.assertEqual(len(legacy_alias.json()["token"].split(".")), 3)
         self.assertEqual(pending.status_code, 403)
         self.assertEqual(pending.json()["error"], "account_pending")
         self.assertIn("attente", pending.json()["detail"])
@@ -368,20 +424,29 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrong_username.status_code, 401)
         self.assertEqual(wrong_username.json(), wrong_password.json())
 
-    async def test_superadmin_login_does_not_accept_email_identifier(self):
+    async def test_username_login_and_legacy_alias_find_superadmin_by_email(self):
         app, cols = self._app()
         cols.superadmins.documents[0]["email"] = "root@example.test"
         with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=True)):
-            response = await self._request(
+            username_response = await self._request(
                 app,
                 "POST",
                 "/auth/login",
                 self.admin_token,
-                {"email": "root@example.test", "password": "invalid"},
+                {"username": "ROOT-USER", "password": "pass"},
+            )
+            alias_response = await self._request(
+                app,
+                "POST",
+                "/auth/superuser/login",
+                self.admin_token,
+                {"email": "root@example.test", "password": "pass"},
             )
 
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()["error"], "invalid_email_or_password")
+        self.assertEqual(username_response.status_code, 200)
+        self.assertEqual(username_response.json()["user"]["role"], "superadmin")
+        self.assertEqual(alias_response.status_code, 200)
+        self.assertEqual(alias_response.json()["user"]["role"], "superadmin")
 
     async def test_admin_login_returns_admin_role(self):
         app, cols = self._app()
@@ -396,6 +461,35 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["user"]["role"], "admin")
+        self.assertIn("must_change_password", response.json()["user"])
+
+    async def test_deleted_admin_token_is_rejected(self):
+        app, cols = self._app()
+        cols.admins.documents.pop(0)
+        response = await self._request(app, "GET", "/invites", self.admin_token)
+        self.assertEqual(response.status_code, 401)
+
+    async def test_legacy_superusers_migrate_idempotently_to_superadmin_role(self):
+        legacy = {
+            "_id": self.superadmin_id,
+            "email": "old-root@example.test",
+            "password_hash": "preserved-hash",
+            "created_at": self.now,
+        }
+        app, cols = self._app()
+        cols.superadmins = FakeCollection()
+        cols.legacy_superusers = FakeCollection([legacy])
+
+        await migrate_legacy_superusers(cols)
+        await migrate_legacy_superusers(cols)
+
+        self.assertEqual(len(cols.superadmins.documents), 1)
+        migrated = cols.superadmins.documents[0]
+        self.assertEqual(migrated["_id"], self.superadmin_id)
+        self.assertEqual(migrated["role"], "superadmin")
+        self.assertEqual(migrated["username"], "old-root@example.test")
+        self.assertEqual(migrated["password_hash"], "preserved-hash")
+        self.assertEqual(cols.legacy_superusers.documents[0]["role"], "superadmin")
 
     async def test_create_admin_keeps_secrets_out_of_response_and_returns_failed_mail_link(self):
         app, cols = self._app()
@@ -484,7 +578,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed.status_code, 200)
         self.assertEqual(farmer_change.status_code, 403)
         self.assertEqual(me.json()["username"], "root-user")
-        self.assertNotIn("email", me.json())
+        self.assertEqual(me.json()["email"], "root@example.test")
 
     async def test_subscription_request_is_rejected_when_another_is_pending(self):
         app, _ = self._app()
