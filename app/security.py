@@ -114,31 +114,31 @@ async def migrate_legacy_superusers(cols) -> None:
 
 
 async def ensure_bootstrap_superadmin(cols) -> None:
-    if not settings.superuser_email.strip() or not settings.superuser_password:
-        return
-    email = settings.superuser_email.strip().lower()
-    existing = await cols.superadmins.find_one(
-        {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
-    )
-    if existing:
-        return
-
-    document = {
-        "name": email.split("@", 1)[0],
-        "email": email,
-        "username": email,
-        "role": "superadmin",
-        "must_change_password": False,
-        "password_hash": await hash_password_async(settings.superuser_password),
-        "created_at": datetime.now(timezone.utc),
-    }
-    try:
-        await cols.superadmins.insert_one(document)
-    except DuplicateKeyError:
-        if not await cols.superadmins.find_one(
+    if settings.superuser_email.strip() and settings.superuser_password:
+        email = settings.superuser_email.strip().lower()
+        existing = await cols.superadmins.find_one(
             {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
-        ):
-            raise
+        )
+        if not existing:
+            document = {
+                "name": email.split("@", 1)[0],
+                "email": email,
+                "username": email,
+                "role": "superadmin",
+                "must_change_password": False,
+                "password_hash": await hash_password_async(settings.superuser_password),
+                "created_at": datetime.now(timezone.utc),
+            }
+            try:
+                await cols.superadmins.insert_one(document)
+            except DuplicateKeyError:
+                if not await cols.superadmins.find_one(
+                    {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
+                ):
+                    raise
+
+    present = await cols.superadmins.find_one({}, {"_id": 1}) is not None
+    log.info("superadmin account present: %s", "yes" if present else "no")
 
 
 async def ensure_default_admin(cols):

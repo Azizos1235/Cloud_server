@@ -195,6 +195,18 @@ async def _find_superadmin(cols, identifier: str):
     )
 
 
+async def _find_admin_or_superadmin(cols, identifier: str):
+    normalized = _email(identifier)
+    admin = await cols.admins.find_one({"email": normalized})
+    if admin is not None:
+        return admin, "admin"
+
+    superadmin = await _find_superadmin(cols, normalized)
+    if superadmin is not None:
+        return superadmin, "superadmin"
+    return None, None
+
+
 @router.post("/login")
 async def login(body: AuthLoginIn, request: Request, _: None = Depends(rate_limit)):
     cols = request.app.state.cols
@@ -219,22 +231,24 @@ async def login(body: AuthLoginIn, request: Request, _: None = Depends(rate_limi
 
 
 @router.post("/admin/login")
-async def admin_login(body: LoginIn, request: Request, _: None = Depends(rate_limit)):
+async def admin_login(body: AuthLoginIn, request: Request, _: None = Depends(rate_limit)):
     cols = request.app.state.cols
-    email = _email(body.email)
-    admin = await cols.admins.find_one({"email": email})
-    if admin is not None:
-        if not await verify_password_async(body.password, admin.get("password_hash", "")):
-            raise HTTPException(401, "Invalid email or password")
-        _check_admin_login_status(admin)
-        return _login_result(admin, "admin")
-
-    superadmin = await _find_superadmin(cols, email)
-    if superadmin is None or not await verify_password_async(
-        body.password, superadmin.get("password_hash", "")
+    identifier = body.username if body.username is not None else body.email
+    if identifier is None:
+        raise HTTPException(422, "Invalid login request")
+    user, role = await _find_admin_or_superadmin(cols, identifier)
+    invalid_credentials = (
+        "Invalid username or password"
+        if body.username is not None
+        else "Invalid email or password"
+    )
+    if user is None or role is None or not await verify_password_async(
+        body.password, user.get("password_hash", "")
     ):
-        raise HTTPException(401, "Invalid email or password")
-    return _login_result(superadmin, "superadmin")
+        raise HTTPException(401, invalid_credentials)
+    if role == "admin":
+        _check_admin_login_status(user)
+    return _login_result(user, role)
 
 
 @router.post("/superuser/login")

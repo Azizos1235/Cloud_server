@@ -25,10 +25,12 @@ from app.routers.feeders import router as feeders_router
 from app.routers.superuser import router as superuser_router
 from app.security import (
     create_access_token,
+    ensure_bootstrap_superadmin,
     hash_accept_token,
     migrate_legacy_superusers,
     verify_password,
 )
+from scripts.seed_superadmin import _password_hash
 
 
 class FakeCursor:
@@ -516,6 +518,79 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(suspended.status_code, 403)
         self.assertEqual(suspended.json()["error"], "account_suspended")
+
+    async def test_admin_login_accepts_username_or_email_with_normalization(self):
+        app, cols = self._app()
+        cols.admins.documents[0]["password_hash"] = "admin-hash"
+        cols.superadmins.documents[0]["password_hash"] = "superadmin-hash"
+        with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=True)):
+            admin_username = await self._request(
+                app, "POST", "/auth/admin/login", None,
+                {"username": " FARM@EXAMPLE.COM ", "password": "pass"},
+            )
+            superadmin_username = await self._request(
+                app, "POST", "/auth/admin/login", None,
+                {"username": " ROOT-USER ", "password": "pass"},
+            )
+            superadmin_email = await self._request(
+                app, "POST", "/auth/admin/login", None,
+                {"email": " ROOT@EXAMPLE.TEST ", "password": "pass"},
+            )
+
+        self.assertEqual(admin_username.status_code, 200)
+        self.assertEqual(admin_username.json()["user"]["role"], "admin")
+        self.assertEqual(superadmin_username.status_code, 200)
+        self.assertEqual(superadmin_username.json()["user"]["role"], "superadmin")
+        self.assertEqual(superadmin_email.status_code, 200)
+        self.assertEqual(superadmin_email.json()["user"]["role"], "superadmin")
+
+    async def test_admin_login_wrong_password_returns_401(self):
+        app, _ = self._app()
+        with patch("app.routers.auth.verify_password_async", new=AsyncMock(return_value=False)):
+            response = await self._request(
+                app, "POST", "/auth/admin/login", None,
+                {"username": "root-user", "password": "wrong"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+
+    async def test_manual_seeded_superadmin_username_login_and_wrong_password(self):
+        app, cols = self._app()
+        password = "test-only-password"
+        cols.superadmins.documents[0] = {
+            "_id": self.superadmin_id,
+            "username": "root-user",
+            "password_hash": _password_hash(password),
+            "must_change_password": False,
+            "created_at": self.now,
+        }
+
+        mixed_case = await self._request(
+            app, "POST", "/auth/admin/login", None,
+            {"username": " ROOT-USER ", "password": password},
+        )
+        wrong_password = await self._request(
+            app, "POST", "/auth/admin/login", None,
+            {"username": "root-user", "password": "wrong-test-password"},
+        )
+
+        self.assertEqual(mixed_case.status_code, 200)
+        self.assertEqual(mixed_case.json()["user"]["role"], "superadmin")
+        self.assertEqual(wrong_password.status_code, 401)
+
+    async def test_bootstrap_logs_superadmin_presence_without_credentials(self):
+        cols = SimpleNamespace(superadmins=FakeCollection())
+        empty_settings = SimpleNamespace(superuser_email="", superuser_password="")
+        with patch("app.security.settings", empty_settings):
+            with self.assertLogs("app.security", level="INFO") as captured:
+                await ensure_bootstrap_superadmin(cols)
+        self.assertIn("superadmin account present: no", captured.output[0])
+
+        cols.superadmins.documents.append({"_id": self.superadmin_id})
+        with patch("app.security.settings", empty_settings):
+            with self.assertLogs("app.security", level="INFO") as captured:
+                await ensure_bootstrap_superadmin(cols)
+        self.assertIn("superadmin account present: yes", captured.output[0])
 
     async def test_superadmin_invalid_username_and_password_return_same_error(self):
         app, _ = self._app()
