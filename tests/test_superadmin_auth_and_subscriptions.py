@@ -57,9 +57,15 @@ class FakeCollection:
 
     def _matches(self, document, query):
         for key, expected in query.items():
+            if key == "$or":
+                if not any(self._matches(document, option) for option in expected):
+                    return False
+                continue
             value = document.get(key)
             if isinstance(expected, dict):
                 if "$exists" in expected and (key in document) != expected["$exists"]:
+                    return False
+                if "$in" in expected and value not in expected["$in"]:
                     return False
                 if "$gt" in expected and (value is None or value <= expected["$gt"]):
                     return False
@@ -94,6 +100,16 @@ class FakeCollection:
             return SimpleNamespace(deleted_count=0)
         self.documents.remove(document)
         return SimpleNamespace(deleted_count=1)
+
+    async def delete_many(self, query):
+        remaining = [
+            document
+            for document in self.documents
+            if not self._matches(document, query)
+        ]
+        deleted_count = len(self.documents) - len(remaining)
+        self.documents[:] = remaining
+        return SimpleNamespace(deleted_count=deleted_count)
 
     async def count_documents(self, query):
         return sum(1 for document in self.documents if self._matches(document, query))
@@ -183,6 +199,12 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             legacy_superusers=FakeCollection(),
             profiles=FakeCollection(),
             invites=FakeCollection(),
+            tasks=FakeCollection(),
+            alerts=FakeCollection(),
+            qr_tokens=FakeCollection(),
+            daily=FakeCollection(),
+            realtime=FakeCollection(),
+            dispatch=FakeCollection(),
         )
         app = FastAPI()
         app.state.cols = cols
@@ -637,6 +659,132 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                 if item["_id"] == request_id
             )
             self.assertEqual(stored["status"], "rejected")
+
+    async def test_admin_delete_cascades_through_tenant_data_without_touching_others(self):
+        app, cols = self._app()
+        other_admin_id = ObjectId("65a000000000000000000006")
+        other_eleveur_id = ObjectId("65a000000000000000000007")
+        cow_profile_id = ObjectId("65a000000000000000000008")
+        other_cow_profile_id = ObjectId("65a000000000000000000009")
+        other_admin = {
+            "_id": other_admin_id,
+            "name": "Other farm",
+            "email": "other@example.test",
+            "status": "active",
+        }
+        other_eleveur = {
+            "_id": other_eleveur_id,
+            "admin_id": other_admin_id,
+            "name": "Other farmer",
+        }
+        cols.admins.documents.append(other_admin)
+        cols.eleveurs.documents.append(other_eleveur)
+        cols.profiles.documents.extend([
+            {
+                "_id": cow_profile_id,
+                "admin_id": self.admin_id,
+                "cow_id": "COW-01",
+                "nfc_uid": "RFID-01",
+            },
+            {
+                "_id": other_cow_profile_id,
+                "admin_id": other_admin_id,
+                "cow_id": "COW-02",
+                "nfc_uid": "RFID-02",
+            },
+        ])
+        cols.subscription_requests.documents.extend([
+            {
+                "_id": ObjectId(),
+                "type": "signup",
+                "name": "Farm",
+                "email": self.admin["email"],
+                "status": "approved",
+            },
+            {
+                "_id": ObjectId(),
+                "type": "renewal",
+                "admin_id": other_admin_id,
+                "email": other_admin["email"],
+                "status": "pending",
+            },
+        ])
+        cols.tasks.documents.extend([
+            {
+                "_id": ObjectId(),
+                "admin_id": self.admin_id,
+                "eleveur_id": self.eleveur_id,
+                "cow_id": "COW-01",
+            },
+            {
+                "_id": ObjectId(),
+                "admin_id": other_admin_id,
+                "eleveur_id": other_eleveur_id,
+                "cow_id": "COW-02",
+            },
+        ])
+        cols.alerts.documents.extend([
+            {
+                "_id": ObjectId(),
+                "admin_id": self.admin_id,
+                "eleveur_id": self.eleveur_id,
+                "cow_id": "COW-01",
+            },
+            {
+                "_id": ObjectId(),
+                "admin_id": other_admin_id,
+                "eleveur_id": other_eleveur_id,
+                "cow_id": "COW-02",
+            },
+        ])
+        cols.qr_tokens.documents.extend([
+            {"_id": ObjectId(), "admin_id": self.admin_id, "eleveur_id": self.eleveur_id},
+            {"_id": ObjectId(), "admin_id": other_admin_id, "eleveur_id": other_eleveur_id},
+        ])
+        cols.invites.documents.extend([
+            {"_id": ObjectId(), "admin_id": self.admin_id},
+            {"_id": ObjectId(), "admin_id": other_admin_id},
+        ])
+        for collection in (cols.daily, cols.realtime, cols.dispatch):
+            collection.documents.extend([
+                {"_id": ObjectId(), "cow_id": "COW-01"},
+                {"_id": ObjectId(), "rfid": "RFID-01"},
+                {"_id": ObjectId(), "cow_id": "COW-02"},
+            ])
+
+        missing_confirmation = await self._request(
+            app, "DELETE", f"/superuser/admins/{self.admin_id}", self.superadmin_token
+        )
+        self.assertEqual(missing_confirmation.status_code, 400)
+        deleted = await self._request(
+            app,
+            "DELETE",
+            f"/superuser/admins/{self.admin_id}?confirm=true",
+            self.superadmin_token,
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertIsNone(await cols.admins.find_one({"_id": self.admin_id}))
+        self.assertIsNotNone(await cols.admins.find_one({"_id": other_admin_id}))
+        self.assertEqual(
+            [item["admin_id"] for item in cols.eleveurs.documents],
+            [other_admin_id],
+        )
+        self.assertEqual(
+            [item["admin_id"] for item in cols.profiles.documents],
+            [other_admin_id],
+        )
+        self.assertEqual(
+            {item["email"] for item in cols.subscription_requests.documents},
+            {other_admin["email"]},
+        )
+        for collection in (
+            cols.tasks, cols.alerts, cols.qr_tokens, cols.invites,
+            cols.daily, cols.realtime, cols.dispatch,
+        ):
+            self.assertEqual(len(collection.documents), 1, collection.documents)
+        self.assertEqual(cols.daily.documents[0]["cow_id"], "COW-02")
+        self.assertEqual(cols.realtime.documents[0]["cow_id"], "COW-02")
+        self.assertEqual(cols.dispatch.documents[0]["cow_id"], "COW-02")
 
     async def test_password_change_gate_exempts_only_me_and_change_password(self):
         app, cols = self._app()

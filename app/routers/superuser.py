@@ -146,28 +146,61 @@ async def delete_admin(
         raise HTTPException(400, "Set confirm=true to delete this admin")
     cols = request.app.state.cols
     oid = to_oid(admin_id)
-    if not await cols.admins.find_one({"_id": oid}, {"_id": 1}):
+    admin = await cols.admins.find_one({"_id": oid})
+    if admin is None:
         raise HTTPException(404, "Admin not found")
 
-    eleveur_ids = [item["_id"] async for item in cols.eleveurs.find({"admin_id": oid}, {"_id": 1})]
-    cow_ids = [
-        identifier
-        async for item in cols.profiles.find(
-            {"admin_id": oid}, {"_id": 1, "cow_id": 1}
-        )
-        for identifier in (item["_id"], item.get("cow_id"))
-        if identifier
-    ]
-    alert_filters = [{"admin_id": oid}]
-    if eleveur_ids:
-        alert_filters.append({"eleveur_id": {"$in": eleveur_ids}})
-    if cow_ids:
-        alert_filters.append({"cow_id": {"$in": cow_ids}})
-
-    await cols.tasks.delete_many({"admin_id": oid})
-    await cols.eleveurs.delete_many({"admin_id": oid})
-    await cols.invites.delete_many({"admin_id": oid})
-    await cols.profiles.delete_many({"admin_id": oid})
-    await cols.alerts.delete_many({"$or": alert_filters})
-    await cols.admins.delete_one({"_id": oid})
+    await _delete_admin_data(cols, admin)
     return {"deleted": admin_id}
+
+
+async def _delete_admin_data(cols, admin: dict) -> None:
+    admin_id = admin["_id"]
+    eleveur_ids = [
+        item["_id"]
+        async for item in cols.eleveurs.find({"admin_id": admin_id}, {"_id": 1})
+    ]
+    cow_ids = set()
+    async for profile in cols.profiles.find(
+        {"admin_id": admin_id}, {"_id": 1, "cow_id": 1, "nfc_uid": 1}
+    ):
+        cow_ids.update(
+            identifier
+            for identifier in (
+                profile["_id"],
+                profile.get("cow_id"),
+                profile.get("nfc_uid"),
+            )
+            if identifier is not None
+        )
+
+    related = [{"admin_id": admin_id}]
+    if eleveur_ids:
+        related.append({"eleveur_id": {"$in": eleveur_ids}})
+    if cow_ids:
+        related.append({"cow_id": {"$in": list(cow_ids)}})
+
+    await cols.subscription_requests.delete_many(
+        {
+            "$or": [
+                {"admin_id": admin_id},
+                {"type": "signup", "email": admin["email"]},
+            ]
+        }
+    )
+    await cols.tasks.delete_many({"$or": related})
+    await cols.alerts.delete_many({"$or": related})
+    await cols.qr_tokens.delete_many({"$or": related})
+    await cols.invites.delete_many({"admin_id": admin_id})
+
+    if cow_ids:
+        data_by_cow = [
+            {"cow_id": {"$in": list(cow_ids)}},
+            {"rfid": {"$in": list(cow_ids)}},
+        ]
+        for collection in (cols.daily, cols.realtime, cols.dispatch):
+            await collection.delete_many({"$or": data_by_cow})
+
+    await cols.profiles.delete_many({"admin_id": admin_id})
+    await cols.eleveurs.delete_many({"admin_id": admin_id})
+    await cols.admins.delete_one({"_id": admin_id})
