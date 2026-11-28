@@ -22,6 +22,7 @@ class Cols:
         self.daily = db[settings.mongo_daily_collection]
         self.alerts = db[settings.mongo_alerts_collection]
         self.dispatch = db[settings.mongo_dispatch_collection]
+        self.feeders = db["feeders"]
 
 
 async def _ensure_pending_request_email_index(col):
@@ -105,6 +106,7 @@ async def ensure_index(cols: Cols):
         (cols.profiles, [("nfc_uid", 1)], {"unique": True, "sparse": True}),
         (cols.alerts,   [("admin_id", 1), ("created_at", -1)], {}),
         (cols.alerts,   [("dedupe_key", 1)], {"unique": True, "sparse": True}),  # no duplicate system alerts
+        (cols.feeders,  [("admin_id", 1)], {}),
     ]
     if settings.realtime_ttl_days > 0:
         specs.append((cols.realtime, [("timestamp", 1)],

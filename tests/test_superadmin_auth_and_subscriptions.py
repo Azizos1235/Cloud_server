@@ -21,6 +21,7 @@ from app.main import http_error
 from app.routers.admin_management import router as admin_router
 from app.routers.auth import router as auth_router
 from app.routers.invites import router as invites_router
+from app.routers.feeders import router as feeders_router
 from app.routers.superuser import router as superuser_router
 from app.security import (
     create_access_token,
@@ -205,6 +206,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
             daily=FakeCollection(),
             realtime=FakeCollection(),
             dispatch=FakeCollection(),
+            feeders=FakeCollection(),
         )
         app = FastAPI()
         app.state.cols = cols
@@ -214,7 +216,61 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(auth_router)
         app.include_router(invites_router)
         app.include_router(superuser_router)
+        app.include_router(feeders_router)
         return app, cols
+
+    async def test_feeders_are_tenant_scoped_and_refill_validates_capacity(self):
+        app, cols = self._app()
+        cols.feeders.documents.extend([
+            {
+                "_id": "FEEDER-01",
+                "admin_id": self.admin_id,
+                "name": "Main feeder",
+                "capacity_g": 40000,
+                "current_quantity_g": 32000,
+                "online": True,
+                "visits_today": 3,
+                "cows_today": 2,
+            },
+            {
+                "_id": "FEEDER-OTHER",
+                "admin_id": ObjectId("65a000000000000000000099"),
+                "name": "Other feeder",
+                "capacity_g": 40000,
+                "current_quantity_g": 10000,
+            },
+        ])
+
+        listed = await self._request(
+            app, "GET", "/feeders", self.admin_token
+        )
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual([item["id"] for item in listed.json()], ["FEEDER-01"])
+        self.assertEqual(listed.json()[0]["capacity_g"], 40000)
+
+        exceeded = await self._request(
+            app,
+            "POST",
+            "/feeders/FEEDER-01/refill",
+            self.admin_token,
+            {"quantity_g": 9000},
+        )
+        self.assertEqual(exceeded.status_code, 422)
+
+        refilled = await self._request(
+            app,
+            "POST",
+            "/feeders/FEEDER-01/refill",
+            self.admin_token,
+            {"quantity_g": 1000},
+        )
+        self.assertEqual(refilled.status_code, 200, refilled.text)
+        self.assertEqual(refilled.json()["current_quantity_g"], 33000)
+
+        forbidden = await self._request(
+            app, "GET", "/feeders", self.superadmin_token
+        )
+        self.assertEqual(forbidden.status_code, 403)
 
     async def test_contract_shapes_for_login_profile_stats_and_requests(self):
         app, _ = self._app()
@@ -282,6 +338,7 @@ class SuperadminEndpointTests(unittest.IsolatedAsyncioTestCase):
                 "dispatch",
                 "profiles",
                 "alerts",
+                "feeders",
             )
         }
         collections["superadmins"] = superadmins

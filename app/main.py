@@ -21,6 +21,7 @@ from app.routers import (
     auth,
     cows,
     eleveurs,
+    feeders,
     invites,
     profiles,
     subscription,
@@ -115,3 +116,4 @@ app.include_router(admin_management.router)
 app.include_router(subscription.router)
 app.include_router(superuser.router)
 app.include_router(ws.router)
+app.include_router(feeders.router)
