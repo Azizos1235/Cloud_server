@@ -114,31 +114,89 @@ async def migrate_legacy_superusers(cols) -> None:
 
 
 async def ensure_bootstrap_superadmin(cols) -> None:
-    if settings.superuser_email.strip() and settings.superuser_password:
-        email = settings.superuser_email.strip().lower()
-        existing = await cols.superadmins.find_one(
-            {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
-        )
-        if not existing:
-            document = {
-                "name": email.split("@", 1)[0],
-                "email": email,
-                "username": email,
-                "role": "superadmin",
-                "must_change_password": False,
-                "password_hash": await hash_password_async(settings.superuser_password),
-                "created_at": datetime.now(timezone.utc),
-            }
-            try:
-                await cols.superadmins.insert_one(document)
-            except DuplicateKeyError:
-                if not await cols.superadmins.find_one(
-                    {"$or": [{"email": email}, {"username": email}]}, {"_id": 1}
-                ):
-                    raise
+    username = (
+        settings.superadmin_username
+        if settings.superadmin_username.strip()
+        else settings.superuser_email
+    ).strip().lower()
+    password = (
+        settings.superadmin_password
+        if settings.superadmin_password
+        else settings.superuser_password
+    )
+    existing_account = await cols.superadmins.find_one({}, {"_id": 1})
+    existing = (
+        await cols.superadmins.find_one({"username": username}, {"_id": 1})
+        if username
+        else None
+    )
 
-    present = await cols.superadmins.find_one({}, {"_id": 1}) is not None
-    log.info("superadmin account present: %s", "yes" if present else "no")
+    invalid_reason = None
+    if len(username) < 3:
+        invalid_reason = "username must contain at least 3 characters"
+    elif any(character.isspace() for character in username):
+        invalid_reason = "username must not contain spaces"
+    elif not password:
+        invalid_reason = "password is not configured"
+    elif len(password) < 12:
+        invalid_reason = "password must contain at least 12 characters"
+
+    if invalid_reason:
+        log.info(
+            "superadmin account present: %s; bootstrap: skipped (%s)",
+            "yes" if existing_account else "no",
+            invalid_reason,
+        )
+        return
+
+    if existing is not None and not settings.superadmin_reset_password:
+        log.info(
+            "superadmin account present: yes; bootstrap: skipped (account already exists)"
+        )
+        return
+
+    password_hash = await hash_password_async(password)
+    if existing is not None:
+        await cols.superadmins.update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "username": username,
+                    "role": "superadmin",
+                    "password_hash": password_hash,
+                    "must_change_password": True,
+                }
+            },
+        )
+        log.warning(
+            "SUPERADMIN_RESET_PASSWORD is enabled; remove it after this deployment."
+        )
+        log.info("superadmin account present: yes; bootstrap: reset")
+        return
+
+    document = {
+        "name": username,
+        "username": username,
+        "role": "superadmin",
+        "must_change_password": True,
+        "password_hash": password_hash,
+        "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        await cols.superadmins.insert_one(document)
+    except DuplicateKeyError:
+        if await cols.superadmins.find_one({"username": username}, {"_id": 1}):
+            log.info(
+                "superadmin account present: yes; bootstrap: skipped (account already exists)"
+            )
+            return
+        raise
+
+    if settings.superadmin_reset_password:
+        log.warning(
+            "SUPERADMIN_RESET_PASSWORD is enabled; remove it after this deployment."
+        )
+    log.info("superadmin account present: yes; bootstrap: created")
 
 
 async def ensure_default_admin(cols):

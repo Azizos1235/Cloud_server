@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     jwt_expire_hours: int = 168
     eleveur_jwt_expire_hours: int = 8760
+    superadmin_username: str = ""
+    superadmin_password: str = ""
+    superadmin_reset_password: bool = False
     superuser_email: str = ""
     superuser_password: str = ""
     subscription_days_per_month: int = 30

@@ -201,7 +201,9 @@ async def _find_admin_or_superadmin(cols, identifier: str):
     if admin is not None:
         return admin, "admin"
 
-    superadmin = await _find_superadmin(cols, normalized)
+    superadmin = await cols.superadmins.find_one({"username": normalized})
+    if superadmin is None:
+        superadmin = await cols.superadmins.find_one({"email": normalized})
     if superadmin is not None:
         return superadmin, "superadmin"
     return None, None
