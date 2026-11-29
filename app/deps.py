@@ -53,6 +53,12 @@ async def _load_actor(
         raise HTTPException(401, "Invalid token")
 
     if role == "admin":
+        token_version = claims.get("token_version", 0)
+        if (
+            type(token_version) is not int
+            or token_version != user.get("token_version", 0)
+        ):
+            raise HTTPException(401, "Invalid token")
         if user.get("status", "active") == "pending":
             raise api_error(403, "account_pending", "Votre compte est en attente d’activation.")
         if user.get("status", "active") == "suspended":

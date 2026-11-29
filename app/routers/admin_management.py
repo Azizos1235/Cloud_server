@@ -16,6 +16,7 @@ from app.config import settings
 from app.deps import get_actor_allow_expired, get_superadmin
 from app.errors import api_error
 from app.security import hash_accept_token, hash_password_async
+from app.services.audit import write_audit_entry
 from app.services.email import send_admin_credentials
 from app.services.subscription_requests import (
     MonthsIn,
@@ -57,6 +58,10 @@ class SubscriptionRequestIn(BaseModel):
     message: str | None = None
 
 
+class SubscriptionRequestRejectIn(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
 def _admin_out(admin: dict) -> dict:
     result = {
         key: value
@@ -86,7 +91,7 @@ def _request_out(item: dict) -> dict:
 async def create_admin(
     body: AdminCreateIn,
     request: Request,
-    _: dict = Depends(get_superadmin),
+    actor: dict = Depends(get_superadmin),
 ):
     cols = request.app.state.cols
     email = str(body.email).strip().lower()
@@ -101,6 +106,7 @@ async def create_admin(
         "phone": body.phone,
         "password_hash": await hash_password_async(body.password),
         "must_change_password": True,
+        "token_version": 0,
         "subscription_expires_at": None,
         "accept_token_hash": hash_accept_token(token),
         "status": "pending",
@@ -112,6 +118,9 @@ async def create_admin(
         raise api_error(409, "email_taken", "Cette adresse e-mail est déjà utilisée.")
     admin["_id"] = result.inserted_id
     email_sent = await send_admin_credentials(email, body.password, token)
+    await write_audit_entry(
+        cols, actor_id=actor["id"], action="admin.created", admin_id=admin["_id"]
+    )
     response = {"admin": _admin_out(admin), "email_sent": email_sent}
     if not email_sent:
         response["accept_url"] = f"{settings.public_url.rstrip('/')}/accept/{token}"
@@ -136,7 +145,7 @@ async def resend_admin_credentials(
     admin_id: str,
     body: AdminResendIn,
     request: Request,
-    _: dict = Depends(get_superadmin),
+    actor: dict = Depends(get_superadmin),
 ):
     cols = request.app.state.cols
     oid = _id_or_404(admin_id, "admin")
@@ -158,6 +167,9 @@ async def resend_admin_credentials(
         raise api_error(409, "admin_not_pending", "Seuls les comptes en attente peuvent être renvoyés.")
     admin.update(update)
     email_sent = await send_admin_credentials(admin["email"], body.password, token)
+    await write_audit_entry(
+        cols, actor_id=actor["id"], action="admin.invitation_resent", admin_id=oid
+    )
     result = {"admin": _admin_out(admin), "email_sent": email_sent}
     if not email_sent:
         result["accept_url"] = f"{settings.public_url.rstrip('/')}/accept/{token}"
@@ -168,7 +180,7 @@ async def resend_admin_credentials(
 async def delete_admin(
     admin_id: str,
     request: Request,
-    _: dict = Depends(get_superadmin),
+    actor: dict = Depends(get_superadmin),
 ):
     oid = _id_or_404(admin_id, "admin")
     result = await request.app.state.cols.admins.delete_one(
@@ -176,6 +188,12 @@ async def delete_admin(
     )
     if result.deleted_count == 0:
         raise api_error(409, "admin_not_pending", "Seuls les comptes en attente peuvent être supprimés.")
+    await write_audit_entry(
+        request.app.state.cols,
+        actor_id=actor["id"],
+        action="admin.pending_deleted",
+        admin_id=oid,
+    )
     return {"deleted": admin_id}
 
 
@@ -198,11 +216,11 @@ async def approve_subscription_request(
     request: Request,
     response: Response,
     body: MonthsIn = MonthsIn(),
-    _: dict = Depends(get_superadmin),
+    actor: dict = Depends(get_superadmin),
 ):
     oid = _id_or_404(request_id, "request")
     result, response.status_code = await approve_subscription_request_shared(
-        request.app.state.cols, oid, body.months
+        request.app.state.cols, oid, body.months, actor["id"]
     )
     return result
 
@@ -211,10 +229,16 @@ async def approve_subscription_request(
 async def reject_subscription_request(
     request_id: str,
     request: Request,
-    _: dict = Depends(get_superadmin),
+    body: SubscriptionRequestRejectIn | None = None,
+    actor: dict = Depends(get_superadmin),
 ):
     oid = _id_or_404(request_id, "request")
-    await reject_subscription_request_shared(request.app.state.cols, oid)
+    await reject_subscription_request_shared(
+        request.app.state.cols,
+        oid,
+        body.reason if body else None,
+        actor["id"],
+    )
     return {"status": "rejected"}
 
 
